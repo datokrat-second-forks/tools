@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""lowprio - cap the total memory a group of unimportant processes may use.
+
+Commands:
+
+    lowprio run <cmd>...    run a command inside the capped cgroup
+    lowprio <cmd>...        shorthand for `lowprio run <cmd>...`
+    lowprio setup           create or refresh the cgroup
+    lowprio status          show the limit, current usage and members
+    lowprio kill            kill everything in the group
+
+Memory-hungry but unimportant jobs (a `lake build`, a batch script) can drive
+a machine into swapless reclaim thrash long before anything is OOM-killed:
+the box freezes but nothing dies. `lowprio` puts such jobs in one cgroup v2
+group with a `memory.max` ceiling — by default 70% of the memory this machine
+or container is allowed — so they share a single budget. Cross it and the
+kernel kills the whole group at once, in milliseconds, while everything
+outside the group is untouched.
+
+`memory.high` is deliberately left at `max`. It throttles rather than kills:
+it stalls the group until reclaim frees pages, and with no swap anonymous
+memory is unreclaimable, so a runaway process hangs there forever and never
+reaches `memory.max` — turning a fast crash into the freeze we set out to
+avoid. `--high PERCENT` enables it anyway, and warns when there is no swap.
+
+Cgroups are in-kernel state and vanish on reboot; `run` recreates the group
+whenever it is missing, so there is nothing to re-run by hand.
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+GROUP = "lowprio"
+
+# The cgroup that the machine's own processes are moved into, so that the
+# container cgroup can distribute memory to children instead of holding
+# processes itself. See `delegate` and the README's "How it works".
+LEAF = "main"
+
+DEFAULT_PERCENT = 70
+DEFAULT_CPU_WEIGHT = 50  # relative to the default weight of 100
+
+SUBCOMMANDS = ("run", "setup", "status", "kill")
+
+
+class LowprioError(Exception):
+    """A user-facing error; main() prints it and exits 1."""
+
+
+# --------------------------------------------------------------------------- #
+# cgroup filesystem access (tests replace `write` with an emulator)
+# --------------------------------------------------------------------------- #
+def read(path):
+    """Read a cgroup interface file, stripped."""
+    try:
+        return Path(path).read_text().strip()
+    except OSError as err:
+        raise LowprioError(f"cannot read {path}: {err.strerror}") from err
+
+
+def write(path, value):
+    """Write a single value to a cgroup interface file."""
+    try:
+        with open(path, "w") as handle:
+            handle.write(str(value))
+    except OSError as err:
+        raise LowprioError(f"cannot write {value!r} to {path}: {err.strerror}") from err
+
+
+def mib(value):
+    """Format a byte count (or the literal 'max') as MiB."""
+    if value == "max":
+        return "max"
+    return f"{int(value) // 1048576} MiB"
+
+
+def swap_enabled():
+    """True when the kernel has at least one active swap area."""
+    try:
+        return len(Path("/proc/swaps").read_text().splitlines()) > 1
+    except OSError:
+        return False
+
+
+def total_memory(root):
+    """Bytes this machine or container may use: its own memory.max, else RAM."""
+    limit = read(root / "memory.max")
+    if limit != "max":
+        return int(limit)
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemTotal:"):
+            return int(line.split()[1]) * 1024
+    raise LowprioError("cannot determine total memory")
+
+
+def limit_bytes(total, percent):
+    """The ceiling for `percent` of `total`, rounded down to a whole page."""
+    if not 1 <= percent <= 100:
+        raise LowprioError(f"--percent must be between 1 and 100, got {percent}")
+    return total * percent // 100 // 4096 * 4096
+
+
+# --------------------------------------------------------------------------- #
+# Group setup
+# --------------------------------------------------------------------------- #
+def delegate(root):
+    """Make `root` able to hand memory to child cgroups. True if it changed.
+
+    cgroup v2 forbids a cgroup from both holding processes and distributing
+    resources to children (a bare process and a whole child cgroup are not
+    comparable, so controllers could not weigh them against each other). The
+    real root is exempt, but under a cgroup namespace the visible root is an
+    ordinary cgroup, so enabling a controller there fails with EBUSY while it
+    still holds processes. Moving them into a `main` leaf turns the visible
+    root into a pure distributor. Migration sends no signals.
+    """
+    if "memory" in read(root / "cgroup.subtree_control").split():
+        return False
+    if "memory" not in read(root / "cgroup.controllers").split():
+        raise LowprioError(
+            f"the memory controller is not available in {root} — "
+            "the host has not delegated it to this container"
+        )
+
+    leaf = root / LEAF
+    leaf.mkdir(exist_ok=True)
+    procs = root / "cgroup.procs"
+    # Reading cgroup.procs while writing to it skips entries, so snapshot
+    # first; repeat because processes keep being spawned into the root.
+    for _ in range(5):
+        pids = read(procs).split()
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                write(leaf / "cgroup.procs", pid)
+            except LowprioError:
+                pass  # the process exited, or refuses to migrate
+    remaining = read(procs).split()
+    if remaining:
+        raise LowprioError(
+            f"{len(remaining)} process(es) could not be moved out of {root}; "
+            "the memory controller cannot be enabled while they are there"
+        )
+
+    write(root / "cgroup.subtree_control", "+memory +pids +cpu")
+    return True
+
+
+def ensure_group(root, percent=None, high=None, cpu_weight=None):
+    """Create or refresh the capped group. Returns (path, memory.max, total).
+
+    Only limits that were asked for are written. An existing group therefore
+    keeps the settings it was created with, so a plain `lowprio <cmd>` never
+    silently resets a ceiling that an earlier `lowprio setup` established.
+    """
+    delegate(root)
+    total = total_memory(root)
+    group = root / GROUP
+    fresh = not group.is_dir()
+    group.mkdir(exist_ok=True)
+    if fresh:
+        percent = DEFAULT_PERCENT if percent is None else percent
+        cpu_weight = DEFAULT_CPU_WEIGHT if cpu_weight is None else cpu_weight
+        high = 0 if high is None else high
+
+    # Order matters: relax memory.high before lowering memory.max, so a
+    # refresh can never leave high above max.
+    if high is not None:
+        write(group / "memory.high", "max" if high == 0 else limit_bytes(total, high))
+    if percent is not None:
+        write(group / "memory.max", limit_bytes(total, percent))
+    if cpu_weight is not None:
+        write(group / "cpu.weight", cpu_weight)
+    write(group / "memory.oom.group", 1)  # kill the group, not one worker
+    return group, read(group / "memory.max"), total
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+def cmd_setup(args):
+    group, limit, total = ensure_group(
+        args.root, args.percent, args.high, args.cpu_weight
+    )
+    share = f"{round(100 * int(limit) / total)}%"
+    print(f"{group}: memory.max = {mib(limit)} of {mib(total)} ({share})")
+    if args.high and not swap_enabled():
+        print(
+            "warning: --high throttles instead of killing, and with no swap "
+            "a runaway process stalls there forever without ever reaching "
+            "memory.max.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_run(args):
+    if not args.command:
+        raise LowprioError("no command given (try: lowprio run lake build)")
+    group, _, _ = ensure_group(args.root, args.percent, args.high, args.cpu_weight)
+    write(group / "cgroup.procs", os.getpid())
+    try:
+        os.execvp(args.command[0], args.command)
+    except OSError as err:
+        raise LowprioError(f"cannot run {args.command[0]}: {err.strerror}") from err
+
+
+def cmd_status(args):
+    group = args.root / GROUP
+    if not group.is_dir():
+        print(f"{group} does not exist — run 'lowprio setup' or 'lowprio run'.")
+        return 1
+
+    total = total_memory(args.root)
+    limit = read(group / "memory.max")
+    current = int(read(group / "memory.current"))
+    percent = f"{100 * current // int(limit)}%" if limit != "max" else "-"
+    print(f"limit:    {mib(limit)} of {mib(total)}")
+    print(f"in use:   {mib(current)} ({percent} of the limit)")
+    print(f"peak:     {mib(read(group / 'memory.peak'))}")
+
+    high = read(group / "memory.high")
+    if high != "max":
+        note = "" if swap_enabled() else "  (no swap: this can stall the group)"
+        print(f"throttle: {mib(high)}{note}")
+
+    events = dict(zip(*[iter(read(group / "memory.events").split())] * 2))
+    print(
+        "events:   {oom_kill} kill(s), {oom_group_kill} group kill(s), "
+        "{high} throttle stall(s)".format(**events)
+    )
+
+    pids = read(group / "cgroup.procs").split()
+    print(f"members:  {len(pids)}")
+    for pid in pids:
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            rss = int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * 4096
+        except (OSError, IndexError, ValueError):
+            continue  # exited while we looked
+        print(f"  {pid:>8}  {mib(rss):>9}  {comm}")
+    return 0
+
+
+def cmd_kill(args):
+    group = args.root / GROUP
+    if not group.is_dir():
+        raise LowprioError(f"{group} does not exist")
+    count = len(read(group / "cgroup.procs").split())
+    write(group / "cgroup.kill", 1)
+    print(f"killed {count} process(es) in {group}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def add_limit_options(parser):
+    parser.add_argument(
+        "--percent", type=int, default=None, metavar="N",
+        help="hard memory ceiling, as a percentage of total "
+             f"(default: {DEFAULT_PERCENT} for a new group, unchanged for an existing one)",
+    )
+    parser.add_argument(
+        "--high", type=int, default=None, metavar="N",
+        help="also throttle at this percentage, 0 to switch it off; needs swap "
+             "to be useful (default: off, see 'How it works' in the README)",
+    )
+    parser.add_argument(
+        "--cpu-weight", type=int, default=None, metavar="N",
+        help="CPU weight of the group, 100 being normal "
+             f"(default: {DEFAULT_CPU_WEIGHT} for a new group, unchanged otherwise)",
+    )
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="lowprio",
+        description="Cap the total memory a group of unimportant processes may use.",
+    )
+    parser.add_argument(
+        "--root", type=Path, default=CGROUP_ROOT, metavar="DIR",
+        help=argparse.SUPPRESS,  # the cgroup v2 mount point; for tests
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run a command inside the capped cgroup")
+    add_limit_options(run)
+    run.add_argument(
+        "command", nargs=argparse.REMAINDER,
+        help="the command to run, e.g. lake build Mathlib",
+    )
+    run.set_defaults(func=cmd_run)
+
+    setup = sub.add_parser("setup", help="create or refresh the cgroup")
+    add_limit_options(setup)
+    setup.set_defaults(func=cmd_setup)
+
+    status = sub.add_parser("status", help="show the limit, usage and members")
+    status.set_defaults(func=cmd_status)
+
+    kill = sub.add_parser("kill", help="kill everything in the group")
+    kill.set_defaults(func=cmd_kill)
+    return parser
+
+
+def normalize(argv):
+    """Let `lowprio <cmd>...` mean `lowprio run <cmd>...`.
+
+    Only a bare word that is not a subcommand is treated this way; use the
+    explicit `run` when the program you want shares a subcommand's name.
+    """
+    if argv and not argv[0].startswith("-") and argv[0] not in SUBCOMMANDS:
+        return ["run"] + argv
+    return argv
+
+
+def main(argv=None):
+    argv = normalize(sys.argv[1:] if argv is None else list(argv))
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except LowprioError as err:
+        print(f"lowprio: error: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
