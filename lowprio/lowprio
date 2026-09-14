@@ -8,6 +8,11 @@ Commands:
     lowprio setup           create or refresh the cgroup
     lowprio status          show the limit, current usage and members
     lowprio kill            kill everything in the group
+    lowprio watch           start, tune or stop the thrash watchdog
+    lowprio schedule NAME <cmd>...   queue a command; the scheduler runs one at a time
+    lowprio waitfor [NAME...]        block until those tasks (or all) have finished
+    lowprio queue           show the running task, the queue and recent results
+    lowprio cancel NAME     drop a queued task or kill a running one
 
 Memory-hungry but unimportant jobs (a `lake build`, a batch script) can drive
 a machine into swapless reclaim thrash long before anything is OOM-killed:
@@ -23,13 +28,36 @@ memory is unreclaimable, so a runaway process hangs there forever and never
 reaches `memory.max` — turning a fast crash into the freeze we set out to
 avoid. `--high PERCENT` enables it anyway, and warns when there is no swap.
 
+`memory.max` has a loophole of its own: the kernel kills only when reclaim
+makes no progress, and file-backed memory — mmap'd .olean files, page cache —
+can always be reclaimed and read back. A build at its ceiling therefore never
+dies; it re-reads the same pages forever and the whole machine stalls behind
+the saturated disk. The `lowprio-watch` daemon (see watch.c) closes that
+loophole from user space: it watches the kernel's refault counter and kills
+the group when the rate stays high. `run` and `setup` start it if it is not
+running; `watch` tunes or stops it.
+
+Two heavy jobs at once are worse than two in a row, so `schedule` queues
+commands for a scheduler daemon that runs them inside the group one after
+the other, each in a child cgroup of its own. A task marked `--preemptable`
+is killed and requeued whenever a normal task arrives, so a long low-value
+build never blocks a short important one. The daemon starts on demand and
+exits when the queue is empty.
+
 Cgroups are in-kernel state and vanish on reboot; `run` recreates the group
 whenever it is missing, so there is nothing to re-run by hand.
 """
 
 import argparse
+import datetime
+import fcntl
+import json
 import os
+import re
+import shlex
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -43,7 +71,26 @@ LEAF = "main"
 DEFAULT_PERCENT = 70
 DEFAULT_CPU_WEIGHT = 50  # relative to the default weight of 100
 
-SUBCOMMANDS = ("run", "setup", "status", "kill")
+# The thrash watchdog: a static binary built from watch.c next to this script.
+WATCH_BIN = Path(__file__).resolve().parent / "lowprio-watch"
+WATCH_PIDFILE = Path("/run/lowprio/watch.pid")
+WATCH_LOG = Path("/var/log/lowprio-watch.log")
+PROC = Path("/proc")
+DEFAULT_RATE = 25000  # refaulted pages per second that count as thrashing
+DEFAULT_HOLD = 5      # seconds the rate must persist before the group is killed
+
+# The task scheduler: a spool of requests, a state file and a daemon.
+SCHED_DIR = Path("/run/lowprio/sched")
+TASK_LOG_DIR = Path("/var/log/lowprio")
+SCHED_LOG = Path("/var/log/lowprio-sched.log")
+TASK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+FINAL_STATES = ("done", "failed", "killed", "cancelled")
+HISTORY = 30  # finished tasks kept in the state file
+MAX_KILLS = 3  # kills by the watchdog or the memory cap before a task is given up
+RETRY_AFTER = 60  # seconds to wait before restarting a task that was killed
+
+SUBCOMMANDS = ("run", "setup", "status", "kill", "watch",
+               "schedule", "waitfor", "queue", "cancel", "_scheduler")
 
 
 class LowprioError(Exception):
@@ -180,6 +227,148 @@ def ensure_group(root, percent=None, high=None, cpu_weight=None):
 
 
 # --------------------------------------------------------------------------- #
+# The thrash watchdog
+# --------------------------------------------------------------------------- #
+def spawn_detached(command):
+    """Start `command` as a daemon and return its pid.
+
+    Double fork: the intermediate child starts a new session and exits at
+    once, so the daemon is an orphan that init reaps, not a child that would
+    linger as a zombie under whatever `lowprio run` goes on to exec. The pipe
+    is close-on-exec, so reading it to EOF also waits until the daemon has
+    actually exec'd (or died) — a caller may inspect it straight away.
+    """
+    reader, writer = os.pipe()  # both close-on-exec
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            daemon = os.fork()
+            if daemon == 0:
+                devnull = os.open(os.devnull, os.O_RDWR)
+                for fd in (0, 1, 2):
+                    os.dup2(devnull, fd)
+                os.execv(command[0], command)
+            os.write(writer, str(daemon).encode())
+        finally:
+            os._exit(0)
+    os.close(writer)
+    data = b""
+    while True:
+        chunk = os.read(reader, 32)
+        if not chunk:
+            break
+        data += chunk
+    os.close(reader)
+    os.waitpid(pid, 0)
+    if not data:
+        raise LowprioError(f"could not start {command[0]}")
+    return int(data)
+
+
+def watchdog_pid():
+    """Pid of the running watchdog, or None."""
+    try:
+        pid = int(WATCH_PIDFILE.read_text().split()[0])
+        state = (PROC / str(pid) / "status").read_text()
+    except (OSError, ValueError, IndexError):
+        return None
+    name = next((l.split(None, 1)[1] for l in state.splitlines() if l.startswith("Name:")), "")
+    zombie = any(l.startswith("State:") and "Z" in l for l in state.splitlines())
+    return pid if name == WATCH_BIN.name and not zombie else None
+
+
+def start_watchdog(root, rate=None, hold=None, dry_run=False):
+    """Start the watchdog unless one is running. Returns (pid, started)."""
+    pid = watchdog_pid()
+    if pid is not None:
+        return pid, False
+    if not WATCH_BIN.exists():
+        raise LowprioError(
+            f"{WATCH_BIN} is missing — run 'make' in {WATCH_BIN.parent} to build it"
+        )
+    rate = DEFAULT_RATE if rate is None else rate
+    hold = DEFAULT_HOLD if hold is None else hold
+    if rate <= 0 or hold < 0:
+        raise LowprioError("--rate must be positive and --hold non-negative")
+    command = [
+        str(WATCH_BIN), "--root", str(root), "--log", str(WATCH_LOG),
+        "--rate", str(rate), "--hold", str(hold),
+    ]
+    if dry_run:
+        command.append("--dry-run")
+    WATCH_PIDFILE.parent.mkdir(parents=True, exist_ok=True)
+    pid = spawn_detached(command)
+    settings = f"rate={rate} hold={hold}" + (" dry-run" if dry_run else "")
+    WATCH_PIDFILE.write_text(f"{pid} {settings}\n")
+    if watchdog_pid() is None:
+        raise LowprioError(f"the watchdog exited right after starting; see {WATCH_LOG}")
+    leave_group(root, pid)
+    return pid, True
+
+
+def leave_group(root, pid):
+    """Move a daemon into the `main` leaf, in case it was started from a shell
+    that is itself inside the capped group: a group kill must not take it."""
+    leaf = root / LEAF
+    if leaf.is_dir():
+        try:
+            write(leaf / "cgroup.procs", pid)
+        except LowprioError:
+            pass
+
+
+def stop_watchdog():
+    """Stop the watchdog. Returns its pid, or None if none was running."""
+    pid = watchdog_pid()
+    if pid is not None:
+        os.kill(pid, 15)
+    try:
+        WATCH_PIDFILE.unlink()
+    except OSError:
+        pass
+    return pid
+
+
+def watchdog_settings():
+    """The settings recorded when the watchdog was started, as a string."""
+    try:
+        return WATCH_PIDFILE.read_text().split(None, 1)[1].strip()
+    except (OSError, IndexError):
+        return ""
+
+
+def watchdog_events(count):
+    """The last `count` kill events from the watchdog log."""
+    try:
+        lines = WATCH_LOG.read_text().splitlines()
+    except OSError:
+        return []
+    verbs = ("killed", "would kill", "failed to kill", "thrashing")
+    return [l for l in lines if any(v in l for v in verbs)][-count:]
+
+
+def print_watchdog_state():
+    pid = watchdog_pid()
+    if pid is None:
+        print("watchdog: not running")
+        return
+    print(f"watchdog: running (pid {pid}, {watchdog_settings()}), log in {WATCH_LOG}")
+    for event in watchdog_events(3):
+        print(f"  {event}")
+
+
+def maybe_start_watchdog(args):
+    """Start the watchdog for `run`/`setup`; a missing binary is a warning."""
+    if getattr(args, "no_watchdog", False):
+        return
+    try:
+        start_watchdog(args.root)
+    except LowprioError as err:
+        print(f"lowprio: warning: no thrash watchdog: {err}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
 def cmd_setup(args):
@@ -188,6 +377,8 @@ def cmd_setup(args):
     )
     share = f"{round(100 * int(limit) / total)}%"
     print(f"{group}: memory.max = {mib(limit)} of {mib(total)} ({share})")
+    maybe_start_watchdog(args)
+    print_watchdog_state()
     if args.high and not swap_enabled():
         print(
             "warning: --high throttles instead of killing, and with no swap "
@@ -202,6 +393,7 @@ def cmd_run(args):
     if not args.command:
         raise LowprioError("no command given (try: lowprio run lake build)")
     group, _, _ = ensure_group(args.root, args.percent, args.high, args.cpu_weight)
+    maybe_start_watchdog(args)  # before we enter the group: it must stay outside
     write(group / "cgroup.procs", os.getpid())
     try:
         os.execvp(args.command[0], args.command)
@@ -243,6 +435,10 @@ def cmd_status(args):
         except (OSError, IndexError, ValueError):
             continue  # exited while we looked
         print(f"  {pid:>8}  {mib(rss):>9}  {comm}")
+    print_watchdog_state()
+    state = read_state()
+    running = state["running"]["name"] if state["running"] else "nothing"
+    print(f"tasks:    running {running}, {len(state['queued']) + len(spooled_tasks())} queued")
     return 0
 
 
@@ -254,6 +450,520 @@ def cmd_kill(args):
     write(group / "cgroup.kill", 1)
     print(f"killed {count} process(es) in {group}")
     return 0
+
+
+def cmd_watch(args):
+    if args.stop:
+        pid = stop_watchdog()
+        print(f"stopped watchdog (pid {pid})" if pid else "watchdog was not running")
+        return 0
+    tuned = args.rate is not None or args.hold is not None or args.dry_run
+    if tuned and watchdog_pid() is not None:
+        stop_watchdog()  # restart with the new settings
+    pid, started = start_watchdog(args.root, args.rate, args.hold, args.dry_run)
+    print(f"{'started' if started else 'already running:'} watchdog (pid {pid})")
+    print_watchdog_state()
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# The task scheduler
+# --------------------------------------------------------------------------- #
+def now_iso():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def clock(iso):
+    """'12:01:03' from an ISO timestamp, for the queue listing."""
+    return iso[11:19] if iso else "-"
+
+
+def duration(start, end=None):
+    """A short human duration between two ISO timestamps."""
+    if not start:
+        return "-"
+    a = datetime.datetime.fromisoformat(start)
+    b = datetime.datetime.fromisoformat(end) if end else datetime.datetime.now()
+    seconds = int((b - a).total_seconds())
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(path)
+
+
+class sched_lock:
+    """Serialises the daemon's ticks against `schedule`, `cancel` and friends,
+    so that a request is never written while the daemon decides to exit."""
+
+    def __enter__(self):
+        SCHED_DIR.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(SCHED_DIR / "lock", os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def read_state():
+    try:
+        return json.loads((SCHED_DIR / "state.json").read_text())
+    except (OSError, ValueError):
+        return {"scheduler": None, "running": None, "queued": [], "done": []}
+
+
+def spooled_tasks():
+    """Requests the daemon has not absorbed yet, oldest first."""
+    tasks = []
+    for path in sorted((SCHED_DIR / "spool").glob("task-*.json")):
+        try:
+            tasks.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            pass
+    return tasks
+
+
+def active_names(state):
+    names = {t["name"] for t in state["queued"]} | {t["name"] for t in spooled_tasks()}
+    if state["running"]:
+        names.add(state["running"]["name"])
+    return names
+
+
+def scheduler_pid():
+    """Pid of the running scheduler daemon, or None."""
+    try:
+        pid = int((SCHED_DIR / "pid").read_text().split()[0])
+        cmdline = (PROC / str(pid) / "cmdline").read_bytes()
+    except (OSError, ValueError, IndexError):
+        return None
+    return pid if b"_scheduler" in cmdline else None
+
+
+def ensure_scheduler(root):
+    """Start the daemon if none runs. Call with the lock held. (pid, started)."""
+    pid = scheduler_pid()
+    if pid is not None:
+        return pid, False
+    command = [sys.executable, str(Path(__file__).resolve()), "--root", str(root), "_scheduler"]
+    pid = spawn_detached(command)
+    (SCHED_DIR / "pid").write_text(f"{pid}\n")
+    return pid, True
+
+
+class Scheduler:
+    """Runs queued tasks in the capped group, one at a time.
+
+    `tick()` does one round: absorb new requests, reap a finished task,
+    preempt if a normal task is waiting behind a preemptable one, start the
+    next task, save the state file. Each task runs in its own child cgroup
+    of the group, so killing a task takes its whole process tree and nothing
+    else. Tests drive `tick()` directly; the daemon loops over it.
+    """
+
+    def __init__(self, root, log=None):
+        self.root = root
+        self.group = root / GROUP
+        self.log = log or (lambda message: None)
+        self.queue, self.running, self.done, self.pid = [], None, [], None
+        self.marks = (0, 0)
+        self.recover()
+
+    # -- persistence ------------------------------------------------------- #
+    def recover(self):
+        state = read_state()
+        self.queue, self.done = state["queued"], state["done"]
+        task = state["running"]
+        if task:
+            self.kill_cgroup(self.cgroup(task), task.get("pid"))
+            self.remove_cgroup(self.cgroup(task))
+            self.requeue(task, "restarted after the scheduler stopped")
+            self.log(f"{task['name']}: was running when the scheduler stopped; requeued")
+
+    def save(self):
+        write_json(SCHED_DIR / "state.json", {
+            "scheduler": os.getpid(), "running": self.running,
+            "queued": self.queue, "done": self.done[-HISTORY:],
+        })
+
+    def tick(self):
+        self.absorb()
+        self.reap()
+        self.preempt()
+        self.dispatch()
+        self.save()
+
+    def idle(self):
+        return self.running is None and not self.queue
+
+    # -- requests ---------------------------------------------------------- #
+    def absorb(self):
+        spool = SCHED_DIR / "spool"
+        for path in sorted(spool.glob("task-*.json")):
+            task = json.loads(path.read_text())
+            path.unlink()
+            if task["name"] in self.names():
+                self.finish(task, "failed", None, "a task of this name is already queued")
+            else:
+                self.queue.append(task)
+                self.log(f"{task['name']}: queued {shlex.join(task['argv'])}")
+        for path in sorted(spool.glob("cancel-*")):
+            name = path.read_text().strip()
+            path.unlink()
+            self.cancel(name)
+
+    def names(self):
+        names = {t["name"] for t in self.queue}
+        if self.running:
+            names.add(self.running["name"])
+        return names
+
+    def cancel(self, name):
+        if self.running and self.running["name"] == name:
+            task = self.running
+            self.stop_running()
+            self.finish(task, "cancelled", None, "cancelled while running")
+        else:
+            for task in self.queue:
+                if task["name"] == name:
+                    self.queue.remove(task)
+                    self.finish(task, "cancelled", None, "cancelled while queued")
+                    break
+            else:
+                self.log(f"{name}: cancel ignored, no such task")
+
+    # -- the running task -------------------------------------------------- #
+    def cgroup(self, task):
+        return self.group / f"task-{task['name']}"
+
+    def eligible(self):
+        """Queued tasks whose retry pause, if any, has passed."""
+        return [t for t in self.queue if t.get("not_before", 0) <= time.time()]
+
+    def dispatch(self):
+        if self.running:
+            return
+        eligible = self.eligible()
+        if not eligible:
+            return
+        task = next((t for t in eligible if not t["preemptable"]), eligible[0])
+        self.queue.remove(task)
+        self.start(task)
+
+    def start(self, task):
+        cgroup = self.cgroup(task)
+        cgroup.mkdir(exist_ok=True)
+        log = Path(task["log"])
+        log.parent.mkdir(parents=True, exist_ok=True)
+        verb = "restarting" if task["restarts"] else "starting"
+        with open(log, "a") as handle:
+            handle.write(f"=== {now_iso()} lowprio {verb} {task['name']}: "
+                         f"{shlex.join(task['argv'])}  (in {task['cwd']})\n")
+        pid = os.fork()
+        if pid == 0:
+            try:
+                write(cgroup / "cgroup.procs", os.getpid())
+                fd = os.open(log, os.O_WRONLY | os.O_APPEND)
+                os.dup2(fd, 1)
+                os.dup2(fd, 2)
+                os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+                os.chdir(task["cwd"])
+                os.execvpe(task["argv"][0], task["argv"], task["env"])
+            except Exception as err:  # noqa: BLE001 - report anything, then die
+                os.write(2, f"lowprio: cannot start {task['argv'][0]}: {err}\n".encode())
+            finally:
+                os._exit(127)
+        task.update(state="running", started=now_iso(), finished=None, pid=pid)
+        self.running, self.pid = task, pid
+        self.marks = self.kill_marks()
+        self.log(f"{task['name']}: {verb} (pid {pid})")
+
+    def kill_marks(self):
+        """How often the watchdog and the memory cap have killed the group so
+        far, so that a task's death can be attributed to one of them."""
+        try:
+            watchdog = sum("killed the lowprio group" in l for l in WATCH_LOG.read_text().splitlines())
+        except OSError:
+            watchdog = 0
+        try:
+            events = dict(zip(*[iter(read(self.group / "memory.events").split())] * 2))
+            cap = int(events.get("oom_group_kill", 0)) + int(events.get("oom_kill", 0))
+        except (LowprioError, ValueError):
+            cap = 0
+        return watchdog, cap
+
+    def kill_cause(self):
+        """'the watchdog', 'the memory cap', or None for any other signal."""
+        watchdog, cap = self.kill_marks()
+        if watchdog > self.marks[0]:
+            return "the watchdog"
+        if cap > self.marks[1]:
+            return "the memory cap"
+        return None
+
+    def note_in_log(self, task, text):
+        with open(task["log"], "a") as handle:
+            handle.write(f"=== {now_iso()} lowprio: {text}\n")
+
+    def reap(self):
+        if not self.running:
+            return
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        if pid == 0:
+            return
+        task = self.running
+        self.kill_cgroup(self.cgroup(task), None)  # stragglers it left behind
+        self.remove_cgroup(self.cgroup(task))
+        self.running = self.pid = None
+        code = os.waitstatus_to_exitcode(status)
+        if code == 0:
+            self.finish(task, "done", 0, None)
+        elif code > 0:
+            self.finish(task, "failed", code, f"exit status {code}")
+        else:
+            self.killed_from_outside(task, code)
+
+    def killed_from_outside(self, task, code):
+        """A task died of a signal the scheduler did not send. If the watchdog
+        or the memory cap did it, retry a few times — the pressure may have
+        come from elsewhere — then give up and say so; otherwise just record it."""
+        cause = self.kill_cause()
+        if cause is None:
+            self.finish(task, "killed", code, f"killed by signal {-code}")
+            return
+        task["kills"] = task.get("kills", 0) + 1
+        if task["kills"] >= MAX_KILLS:
+            note = f"killed by {cause} {task['kills']} times; giving up"
+            self.note_in_log(task, note)
+            self.finish(task, "failed", code, note)
+            return
+        note = f"killed by {cause} ({task['kills']} of {MAX_KILLS}); retrying in {RETRY_AFTER} s"
+        self.note_in_log(task, note)
+        self.requeue(task, note)
+        task["not_before"] = time.time() + RETRY_AFTER
+        self.log(f"{task['name']}: {note}")
+
+    def finish(self, task, state, code, note):
+        task.update(state=state, exit=code, finished=now_iso(), note=note, pid=None)
+        self.done.append(task)
+        self.log(f"{task['name']}: {state}" + (f" ({note})" if note else ""))
+
+    def preempt(self):
+        task = self.running
+        if not task or not task["preemptable"]:
+            return
+        urgent = next((t for t in self.eligible() if not t["preemptable"]), None)
+        if urgent is None:
+            return
+        self.stop_running()
+        self.requeue(task, f"preempted by {urgent['name']}")
+        self.note_in_log(task, f"preempted by {urgent['name']}; will restart")
+        self.log(f"{task['name']}: preempted by {urgent['name']}")
+
+    def requeue(self, task, note):
+        task.update(state="queued", restarts=task.get("restarts", 0) + 1, note=note,
+                    pid=None, started=None, not_before=0)
+        self.queue.append(task)
+        self.queue.sort(key=lambda t: t["seq"])  # back to its arrival position
+
+    def stop_running(self):
+        """Kill the running task and wait for it; the caller records why."""
+        task = self.running
+        self.kill_cgroup(self.cgroup(task), self.pid)
+        os.waitpid(self.pid, 0)
+        self.remove_cgroup(self.cgroup(task))
+        self.running = self.pid = None
+
+    # -- cgroup plumbing --------------------------------------------------- #
+    def kill_cgroup(self, cgroup, pid):
+        """cgroup.kill, plus SIGKILL to the main pid as belt and braces."""
+        if cgroup.is_dir():
+            try:
+                write(cgroup / "cgroup.kill", 1)
+            except LowprioError:
+                pass
+        if pid:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+        for _ in range(100):  # wait until the kernel reports it empty
+            try:
+                events = read(cgroup / "cgroup.events")
+            except LowprioError:
+                return
+            if "populated 0" in events:
+                return
+            time.sleep(0.05)
+
+    @staticmethod
+    def remove_cgroup(cgroup):
+        try:
+            os.rmdir(cgroup)
+        except OSError:
+            pass
+
+
+def run_scheduler(root):
+    """The daemon: tick under the lock until the queue is empty, then exit."""
+    ensure_group(root)
+    leave_group(root, os.getpid())
+    with open(SCHED_LOG, "a") as handle:
+        def log(message):
+            handle.write(f"{now_iso()} {message}\n")
+            handle.flush()
+        with sched_lock():
+            sched = Scheduler(root, log)
+            log(f"started (pid {os.getpid()})")
+        while True:
+            with sched_lock():
+                sched.tick()
+                if sched.idle():
+                    (SCHED_DIR / "pid").unlink(missing_ok=True)
+                    log("queue empty; exiting")
+                    return 0
+            time.sleep(0.5)
+
+
+def task_line(task, ordinal=None):
+    head = f"{ordinal}." if ordinal else " "
+    flags = []
+    if task["preemptable"]:
+        flags.append("preemptable")
+    if task.get("restarts"):
+        flags.append(f"restarted {task['restarts']}x")
+    if task.get("note"):
+        flags.append(task["note"])
+    if task["state"] == "running":
+        when = f"since {clock(task['started'])} ({duration(task['started'])})"
+    elif task["state"] == "queued":
+        when = f"scheduled {clock(task['scheduled'])}"
+    else:
+        when = f"{clock(task['started'])} - {clock(task['finished'])} ({duration(task['started'], task['finished'])})"
+    return (f"  {head:>3} {task['name']:<16} {task['state']:<9} {when}  "
+            f"{shlex.join(task['argv'])}" + (f"  [{', '.join(flags)}]" if flags else ""))
+
+
+def find_task(state, name):
+    """The task called `name` wherever it is: running, queued, spooled, done."""
+    for task in [state["running"]] + state["queued"] + spooled_tasks():
+        if task and task["name"] == name:
+            return task
+    for task in reversed(state["done"]):
+        if task["name"] == name:
+            return task
+    return None
+
+
+def cmd_schedule(args):
+    if not TASK_NAME.match(args.name):
+        raise LowprioError(f"task name {args.name!r}: use letters, digits, '.', '_' or '-'")
+    if not args.command:
+        raise LowprioError("no command given (try: lowprio schedule build lake build)")
+    ensure_group(args.root)
+    maybe_start_watchdog(args)
+    seq = time.time_ns()
+    task = {
+        "name": args.name, "argv": args.command, "cwd": os.getcwd(),
+        "env": dict(os.environ), "preemptable": args.preemptable, "seq": seq,
+        "log": str(TASK_LOG_DIR / f"{args.name}.log"), "state": "queued",
+        "scheduled": now_iso(), "started": None, "finished": None,
+        "exit": None, "restarts": 0, "kills": 0, "note": None, "pid": None,
+        "not_before": 0,
+    }
+    with sched_lock():
+        state = read_state()
+        if args.name in active_names(state):
+            raise LowprioError(f"a task called {args.name} is already queued or running")
+        (SCHED_DIR / "spool").mkdir(exist_ok=True)
+        TASK_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        Path(task["log"]).write_text("")
+        write_json(SCHED_DIR / "spool" / f"task-{seq}-{args.name}.json", task)
+        ahead = len(state["queued"]) + len(spooled_tasks()) - 1 + bool(state["running"])
+        ensure_scheduler(args.root)
+    kind = "preemptable task" if args.preemptable else "task"
+    print(f"scheduled {kind} {args.name}: {shlex.join(args.command)}")
+    print(f"{ahead} task(s) ahead of it; log: {task['log']}; wait with: lowprio waitfor {args.name}")
+    return 0
+
+
+def cmd_cancel(args):
+    with sched_lock():
+        state = read_state()
+        if args.name not in active_names(state):
+            raise LowprioError(f"no queued or running task called {args.name}")
+        (SCHED_DIR / "spool" / f"cancel-{time.time_ns()}").write_text(args.name)
+        ensure_scheduler(args.root)
+    print(f"cancelling {args.name}")
+    return 0
+
+
+def cmd_waitfor(args):
+    follow = None
+    while True:
+        state = read_state()
+        names = args.names or [t["name"] for t in
+                               [state["running"]] + state["queued"] + spooled_tasks() if t]
+        tasks = {}
+        for name in names:
+            task = find_task(state, name)
+            if task is None:
+                raise LowprioError(f"no task called {name}")
+            tasks[name] = task
+        pending = [t for t in tasks.values() if t["state"] not in FINAL_STATES]
+        if not pending:
+            break
+        if scheduler_pid() is None:
+            with sched_lock():
+                ensure_scheduler(args.root)
+        if args.follow and len(tasks) == 1:
+            task = next(iter(tasks.values()))
+            if follow is None:
+                follow = open(task["log"])
+                follow.seek(0, os.SEEK_END)
+            sys.stdout.write(follow.read())
+            sys.stdout.flush()
+        time.sleep(0.5)
+    if follow:
+        sys.stdout.write(follow.read())
+    worst = 0
+    for task in tasks.values():
+        code = task["exit"] if task["exit"] is not None else (0 if task["state"] == "done" else 1)
+        worst = max(worst, code if code > 0 else (128 - code if code < 0 else 0))
+        print(f"{task['name']}: {task['state']}" + (f" ({task['note']})" if task.get("note") else ""))
+    return worst
+
+
+def cmd_queue(args):
+    state = read_state()
+    pid = scheduler_pid()
+    print(f"scheduler: {'running (pid %d)' % pid if pid else 'idle'}")
+    running = state["running"]
+    print("running:" if running else "running:   nothing")
+    if running:
+        print(task_line(running))
+    queued = state["queued"] + spooled_tasks()
+    print("queued:" if queued else "queued:    nothing")
+    for i, task in enumerate(queued, 1):
+        print(task_line(task, i))
+    if state["done"]:
+        print("recent:")
+        for task in state["done"][-args.recent:]:
+            print(task_line(task))
+    print(f"logs: {TASK_LOG_DIR}/<name>.log")
+    return 0
+
+
+def cmd_scheduler(args):
+    return run_scheduler(args.root)
 
 
 # --------------------------------------------------------------------------- #
@@ -274,6 +984,10 @@ def add_limit_options(parser):
         "--cpu-weight", type=int, default=None, metavar="N",
         help="CPU weight of the group, 100 being normal "
              f"(default: {DEFAULT_CPU_WEIGHT} for a new group, unchanged otherwise)",
+    )
+    parser.add_argument(
+        "--no-watchdog", action="store_true",
+        help="do not start the thrash watchdog if it is not running",
     )
 
 
@@ -305,6 +1019,69 @@ def build_parser():
 
     kill = sub.add_parser("kill", help="kill everything in the group")
     kill.set_defaults(func=cmd_kill)
+
+    watch = sub.add_parser(
+        "watch", help="start, tune or stop the thrash watchdog",
+        description="Start the watchdog if it is not running. Passing --rate, "
+                    "--hold or --dry-run restarts it with those settings.",
+    )
+    watch.add_argument(
+        "--rate", type=float, default=None, metavar="N",
+        help=f"refaulted pages per second that count as thrashing (default {DEFAULT_RATE})",
+    )
+    watch.add_argument(
+        "--hold", type=float, default=None, metavar="S",
+        help=f"seconds the rate must persist before the group is killed (default {DEFAULT_HOLD})",
+    )
+    watch.add_argument(
+        "--dry-run", action="store_true",
+        help="only log what would be killed",
+    )
+    watch.add_argument("--stop", action="store_true", help="stop the watchdog")
+    watch.set_defaults(func=cmd_watch)
+
+    schedule = sub.add_parser(
+        "schedule", help="queue a command for the scheduler",
+        description="Queue a command. The scheduler runs queued tasks inside the "
+                    "capped group one at a time, in the directory and environment "
+                    "of the shell that scheduled them, logging to "
+                    f"{TASK_LOG_DIR}/NAME.log.",
+    )
+    schedule.add_argument(
+        "--preemptable", action="store_true",
+        help="the scheduler may kill and later restart this task to let a "
+             "normal task run first",
+    )
+    schedule.add_argument("--no-watchdog", action="store_true", help=argparse.SUPPRESS)
+    schedule.add_argument("name", help="a name to wait for and cancel by")
+    schedule.add_argument("command", nargs=argparse.REMAINDER, help="the command to run")
+    schedule.set_defaults(func=cmd_schedule)
+
+    waitfor = sub.add_parser(
+        "waitfor", help="block until tasks have finished",
+        description="Block until the named tasks (all tasks, if none are named) have "
+                    "finished. Exits with the worst exit status among them.",
+    )
+    waitfor.add_argument("names", nargs="*", metavar="NAME")
+    waitfor.add_argument(
+        "-f", "--follow", action="store_true",
+        help="print the task's log while waiting (single task only)",
+    )
+    waitfor.set_defaults(func=cmd_waitfor)
+
+    queue = sub.add_parser("queue", help="show the running task, the queue and recent results")
+    queue.add_argument(
+        "--recent", type=int, default=5, metavar="N",
+        help="how many finished tasks to list (default 5)",
+    )
+    queue.set_defaults(func=cmd_queue)
+
+    cancel = sub.add_parser("cancel", help="drop a queued task or kill a running one")
+    cancel.add_argument("name", metavar="NAME")
+    cancel.set_defaults(func=cmd_cancel)
+
+    daemon = sub.add_parser("_scheduler", help=argparse.SUPPRESS)
+    daemon.set_defaults(func=cmd_scheduler)
     return parser
 
 

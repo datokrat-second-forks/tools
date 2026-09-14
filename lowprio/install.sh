@@ -7,6 +7,9 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASHRC="${HOME}/.bashrc"
 LINE="export PATH=\"\$PATH:${DIR}\""
 
+# Build the thrash watchdog (a static C binary) next to the script.
+make -C "$DIR" lowprio-watch
+
 if [ -f "$BASHRC" ] && grep -qF "$DIR" "$BASHRC"; then
     echo "lowprio already on your PATH via $BASHRC — nothing to do."
     exit 0
