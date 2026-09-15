@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""filter-diff - keep or drop changed lines of a diffkit diff by pattern.
+"""filter-diff - filter a diffkit diff by path or changed-line pattern.
 
 Reads a diffkit JSON document on stdin, matches PATTERN against changed
 (added/removed) lines, and writes the filtered document to stdout. Hunks left
@@ -13,6 +13,15 @@ whitespace ignored -- paste a line and it matches that line:
     * `--no-trim` compares the raw line, including leading/trailing whitespace;
     * `-i` / `--ignore-case` is case-insensitive.
 
+Path filters run before the optional line filter:
+    * `--include-path PATH` keeps files that match any included path;
+    * `--exclude-path PATH` removes files that match any excluded path;
+    * repeat either option for multiple files, directories, or glob patterns.
+Paths match either the old or new name, relative to the repository root.
+Matching is case-sensitive. Directories include their descendants.
+Quote globs such as '*.py'. Wildcards can match '/' in a path.
+Without PATTERN, selected files retain all their content and metadata.
+
 Example (hide repeated `lorem ipsum` insertions, keep everything else):
     structured-diff main feature \\
         | filter-diff --exclude "lorem ipsum" \\
@@ -20,6 +29,7 @@ Example (hide repeated `lorem ipsum` insertions, keep everything else):
 """
 
 import argparse
+import fnmatch
 import os
 import re
 import sys
@@ -28,6 +38,36 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _diffcommon as dc  # noqa: E402
 
 PROG = "filter-diff"
+
+
+def path_selector(value):
+    """Accept a repo-relative path or glob without consulting the filesystem."""
+    if not value:
+        raise argparse.ArgumentTypeError("path must not be empty")
+    if value.startswith("/"):
+        raise argparse.ArgumentTypeError("path must be relative to the repository root")
+    while value.startswith("./"):
+        value = value[2:]
+    return value.rstrip("/") or "."
+
+
+def matches_path(path, selector):
+    """Match the entire path or any directory ancestor, case-sensitively."""
+    if selector == ".":
+        return True
+    parts = path.split("/")
+    return any(fnmatch.fnmatchcase("/".join(parts[:i]), selector)
+               for i in range(1, len(parts) + 1))
+
+
+def keep_path(file, includes, excludes):
+    paths = [path for path in (file["old_path"], file["new_path"]) if path]
+
+    def hits(selectors):
+        return any(matches_path(path, selector)
+                   for path in paths for selector in selectors)
+
+    return (not includes or hits(includes)) and not hits(excludes)
 
 
 def build_matcher(args):
@@ -91,7 +131,11 @@ def recount(hunk):
 def main(argv=None):
     p = argparse.ArgumentParser(prog=PROG, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("pattern", help="pattern matched against changed lines")
+    p.add_argument("pattern", nargs="?", help="optional pattern matched against changed lines")
+    p.add_argument("--include-path", action="append", default=[], type=path_selector,
+                   metavar="PATH", help="keep a file, directory, or glob (repeatable)")
+    p.add_argument("--exclude-path", action="append", default=[], type=path_selector,
+                   metavar="PATH", help="remove a file, directory, or glob (repeatable; overrides includes)")
     p.add_argument("-v", "--exclude", action="store_true",
                    help="drop matching lines instead of keeping them")
     p.add_argument("-E", "--regexp", action="store_true",
@@ -110,13 +154,25 @@ def main(argv=None):
                    help="indent the JSON output (default: compact)")
     args = p.parse_args(argv)
 
-    matches = build_matcher(args)
+    if args.pattern is None:
+        if not (args.include_path or args.exclude_path):
+            p.error("provide PATTERN, --include-path, or --exclude-path")
+        if (args.exclude or args.regexp or args.substring or args.ignore_case
+                or args.no_trim or args.side != "both"):
+            p.error("line-matching options require PATTERN")
+
+    matches = build_matcher(args) if args.pattern is not None else None
     sides = {"both": {"add", "del"}, "added": {"add"}, "removed": {"del"}}[args.side]
     keep_matching = not args.exclude
 
     doc = dc.read_doc(PROG)
     kept_files = []
     for f in doc.get("files", []):
+        if not keep_path(f, args.include_path, args.exclude_path):
+            continue
+        if matches is None:
+            kept_files.append(f)
+            continue
         had_hunks = bool(f["hunks"])
         new_hunks = []
         for h in f["hunks"]:

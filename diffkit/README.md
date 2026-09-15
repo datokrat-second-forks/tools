@@ -10,8 +10,8 @@ structured-diff main feature \
 ```
 
 - **`structured-diff`** runs `git diff` and emits it as one JSON document.
-- **`filter-diff`** keeps or drops changed lines by pattern, pruning empty
-  hunks and files.
+- **`filter-diff`** selects files by path and keeps or removes changed lines
+  by pattern. It removes empty hunks and files after line filters.
 - **`render-diff`** renders that JSON into a self-contained, unified-view HTML
   page.
 
@@ -76,8 +76,50 @@ Output goes to stdout. Rename detection is on by default; renames appear with
 ## `filter-diff`
 
 ```
-filter-diff [-v] [-E] [--substring] [-i] [--no-trim] [--side ...] PATTERN
+filter-diff [--include-path PATH] [--exclude-path PATH] [OPTIONS] [PATTERN]
 ```
+
+### Path filters
+
+Use `--include-path` to restrict the diff to a file or directory.
+Use `--exclude-path` to remove a file or directory.
+Repeat either option to select multiple paths.
+
+```sh
+# Keep only changes under src/.
+filter-diff --include-path src/
+
+# Keep src/ and tests/, except generated files and snapshots.
+filter-diff --include-path src/ --include-path tests/ \
+  --exclude-path src/generated/ --exclude-path '*.snap'
+
+# Exclude a directory and a specific file.
+filter-diff --exclude-path vendor/ --exclude-path package-lock.json
+
+# Combine path filters with the existing line filter.
+filter-diff --include-path src/ --exclude 'lorem ipsum'
+```
+
+Paths are relative to the repository root, independent of the current directory.
+Both `src` and `src/` match every file under `src`, but not `src-old`.
+An optional `./` prefix is accepted. The path `.` selects all files.
+
+Path filters also accept shell-style glob patterns: `*`, `?`, and `[abc]`.
+Quote glob patterns to prevent shell expansion.
+Matching is case-sensitive and covers the full path or a directory ancestor.
+Wildcards can match `/`, so `*.py` matches Python files at any depth.
+Line options such as `-i` and `-E` do not affect path filters.
+
+A file must match at least one include when includes are present.
+Excludes take precedence, regardless of option order or `--keep-empty-files`.
+For renames and copies, either the old or new path can match.
+Added files use their new path. Deleted files use their old path.
+
+Without `PATTERN`, selected files retain all content and metadata, including binary files, renames, and mode changes.
+With `PATTERN`, path filters run first, then the line filter applies to selected files.
+At least one path filter or `PATTERN` is required. Line-matching options require `PATTERN`.
+
+### Line filters
 
 Reads a diff document on stdin, tests `PATTERN` against **changed**
 (added/removed) lines, and writes the filtered document to stdout. Context

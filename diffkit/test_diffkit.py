@@ -318,6 +318,120 @@ class TestFilterDiff(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# filter-diff path selection
+# --------------------------------------------------------------------------- #
+class TestPathFilters(unittest.TestCase):
+    def setUp(self):
+        self.doc = doc(
+            file_rec("src/a.py", "src/a.py", hunks=[hunk([
+                line("context", "context", 1, 1),
+                line("del", "old", 2),
+                line("add", "DROP", None, 2),
+                line("add", "keep", None, 3),
+            ], old_count=2, new_count=3, review_id="hunk")], review_id="file"),
+            file_rec(None, "src/nested/b.py", status="added"),
+            file_rec("src/generated/c.py", "src/generated/c.py"),
+            file_rec("src-old/a.py", "src-old/a.py"),
+            file_rec("tests/a.snap", "tests/a.snap"),
+            file_rec("removed/file.txt", None, status="deleted"),
+            file_rec("legacy/name", "src/name", status="renamed", similarity=100),
+            file_rec("legacy/copy", "src/copy", status="copied", similarity=100),
+            file_rec("image.png", "image.png", binary=True),
+            file_rec("run.sh", "run.sh", status="mode", old_mode="100644",
+                     new_mode="100755"),
+        )
+        self.doc["review_id"] = "document"
+
+    def test_directory_boundary_and_optional_slashes(self):
+        for selector in ("src", "src/", "./src/"):
+            with self.subTest(selector=selector):
+                out = filtered(["--include-path", selector], self.doc)
+                self.assertEqual(paths(out), {
+                    "src/a.py", "src/nested/b.py", "src/generated/c.py",
+                    "src/name", "src/copy"})
+
+    def test_exact_file_preserves_content_and_metadata(self):
+        out = filtered(["--include-path", "src/a.py"], self.doc)
+        self.assertEqual(out, {**self.doc, "files": [self.doc["files"][0]]})
+
+    def test_repeatable_includes_and_excludes(self):
+        out = filtered([
+            "--exclude-path", "src/generated", "--include-path", "src",
+            "--include-path", "tests", "--exclude-path", "*.snap",
+            "--keep-empty-files",
+        ], self.doc)
+        self.assertEqual(paths(out), {
+            "src/a.py", "src/nested/b.py", "src/name", "src/copy"})
+
+    def test_exclude_only(self):
+        out = filtered(["--exclude-path", "src", "--exclude-path", "image.png"], self.doc)
+        self.assertEqual(paths(out), {
+            "src-old/a.py", "tests/a.snap", "removed/file.txt", "run.sh"})
+
+    def test_globs(self):
+        for selector, expected in (
+            ("*.py", {"src/a.py", "src/nested/b.py", "src/generated/c.py", "src-old/a.py"}),
+            ("src/?.py", {"src/a.py"}),
+            ("src/[ab].py", {"src/a.py"}),
+            ("*/generated/", {"src/generated/c.py"}),
+            ("SRC", set()),
+        ):
+            with self.subTest(selector=selector):
+                self.assertEqual(paths(filtered(["--include-path", selector], self.doc)), expected)
+
+    def test_both_rename_and_copy_paths(self):
+        for selector in ("legacy", "src/name", "src/copy"):
+            with self.subTest(selector=selector):
+                out = filtered(["--include-path", selector], self.doc)
+                self.assertTrue(paths(out) & {"src/name", "src/copy"})
+                out = filtered(["--include-path", selector, "--exclude-path", "legacy"], self.doc)
+                self.assertEqual(out["files"], [])
+        self.assertEqual(filtered([
+            "--include-path", "legacy", "--exclude-path", "src",
+        ], self.doc)["files"], [])
+
+    def test_added_and_deleted_paths(self):
+        for selector, expected in (("removed", "removed/file.txt"),
+                                   ("src/nested", "src/nested/b.py")):
+            with self.subTest(selector=selector):
+                self.assertEqual(paths(filtered(["--include-path", selector], self.doc)), {expected})
+
+    def test_root_preserves_entire_document(self):
+        for selector in (".", "./"):
+            with self.subTest(selector=selector):
+                self.assertEqual(filtered(["--include-path", selector], self.doc), self.doc)
+        self.assertEqual(filtered(["--exclude-path", "."], self.doc)["files"], [])
+
+    def test_line_filter_combination(self):
+        out = filtered(["--include-path", "src", "-v", "DROP"], self.doc)
+        self.assertNotIn("src-old/a.py", paths(out))
+        h = out["files"][0]["hunks"][0]
+        self.assertEqual([ln["text"] for ln in h["lines"]], ["context", "old", "keep"])
+        self.assertEqual((h["old_count"], h["new_count"]), (2, 2))
+        self.assertEqual(paths(filtered(["--include-path", "src", "DROP"], self.doc)), {"src/a.py"})
+        self.assertEqual(filtered([
+            "--include-path", "SRC", "-i", "DROP",
+        ], self.doc)["files"], [])
+
+    def test_no_matches_and_empty_input(self):
+        self.assertEqual(filtered(["--include-path", "missing"], self.doc)["files"], [])
+        self.assertEqual(filtered(["--include-path", "src"], doc()), doc())
+
+    def test_invalid_arguments(self):
+        for args in ([], ["--include-path", ""], ["--include-path", "/"],
+                     ["--include-path", "src", "-v"],
+                     ["--exclude-path", "src", "--regexp"]):
+            with self.subTest(args=args):
+                res = run_tool("filter-diff", args, self.doc)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("error:", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+    def test_empty_line_pattern_is_not_path_only(self):
+        self.assertEqual(filtered(["--include-path", "src", ""], self.doc)["files"], [])
+
+
+# --------------------------------------------------------------------------- #
 # render-diff
 # --------------------------------------------------------------------------- #
 class TestRenderDiff(unittest.TestCase):
