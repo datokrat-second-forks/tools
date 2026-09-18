@@ -9,14 +9,14 @@ Commands:
 
   * its merge base with master (plus ahead/behind counts),
   * the most recent nightly release (a `nightly-YYYY-MM-DD` tag of
-    leanprover/lean4-nightly) the commit is based on,
-  * the most recent such nightly that also has a mathlib4 nightly-testing
-    release, together with the corresponding commit of
-    leanprover-community/mathlib4-nightly-testing and the batteries and
-    quote4 (Qq) versions that mathlib's lake-manifest.json pins there, and
-  * the most recent such nightly that also has a reference-manual build (a
-    nightly-testing release of leanprover/reference-manual), with the
-    corresponding commit.
+    leanprover/lean4-nightly) the commit is based on, and
+  * the most recent such nightly whose toolchain went green in
+    leanprover/downstream-lean4, i.e. the newest `green-nightly-YYYY-MM-DD`
+    branch there whose nightly the commit is based on. That branch head is
+    the downstream revision the commit "should" correspond to, even after
+    `green`/`downstream-green` have moved on. If the commit belongs to an
+    open lean4 PR that has an adaptation branch (`adaptation-<PR>`), that
+    branch's head is reported as well.
 
 With no commit argument, the HEAD of the Git repository in the current
 directory is used (assumed to be a lean4 checkout). All data comes from the
@@ -26,7 +26,6 @@ to lift the unauthenticated rate limit of 60 requests/hour.
 """
 
 import argparse
-import base64
 import datetime
 import json
 import os
@@ -37,12 +36,7 @@ import urllib.request
 
 LEAN_REPO = "leanprover/lean4"
 NIGHTLY_REPO = "leanprover/lean4-nightly"
-MATHLIB_REPO = "leanprover-community/mathlib4-nightly-testing"
-REFMAN_REPO = "leanprover/reference-manual"
-
-# Mathlib dependencies whose pinned versions we surface, as they appear in
-# mathlib's lake-manifest.json (quote4 is listed under the name "Qq").
-DEP_PACKAGES = ("batteries", "Qq")
+DOWNSTREAM_REPO = "leanprover/downstream-lean4"
 
 # How many days back from the merge base we search for a nightly before
 # concluding something is wrong (a commit's merge base is never far ahead of
@@ -148,17 +142,25 @@ def tag_sha(gh, repo, tag):
     return None if data is None else data["object"]["sha"]
 
 
+def branch_sha(gh, repo, branch):
+    """The commit sha a branch points at, or None if it doesn't exist."""
+    status, data = gh.get(f"repos/{repo}/git/ref/heads/{branch}")
+    return None if data is None else data["object"]["sha"]
+
+
 def nightly_tag(date):
     return f"nightly-{date.isoformat()}"
 
 
-def mathlib_tag(date):
-    return f"nightly-testing-{date.isoformat()}"
+def green_branch(date):
+    """downstream-lean4's branch marking the latest green master commit
+    whose toolchain is the nightly of `date`."""
+    return f"green-nightly-{date.isoformat()}"
 
 
-# leanprover/reference-manual follows the same nightly-testing-<date> tag
-# convention as mathlib4-nightly-testing.
-refman_tag = mathlib_tag
+def adaptation_branch(pr_number):
+    """downstream-lean4's adaptation branch for a lean4 PR."""
+    return f"adaptation-{pr_number}"
 
 
 # --------------------------------------------------------------------------- #
@@ -208,68 +210,65 @@ def find_nightly(gh, mb_sha, mb_date):
     return date, nightly_tag(date), sha
 
 
-def find_nightly_with_release(gh, mb_sha, from_date, repo, tag_fn, what):
-    """Most recent nightly <= from_date that also has a nightly-testing
-    release tagged in `repo`. Returns (tag, sha, rel_tag, rel_sha).
+def find_nightly_with_downstream(gh, mb_sha, from_date):
+    """Most recent nightly <= from_date whose toolchain went green in
+    downstream-lean4, i.e. for which a `green-nightly-<date>` branch exists.
+    Returns (tag, sha, green_branch, green_sha).
 
-    `tag_fn` maps a date to the release tag name in `repo`; `what` names the
-    release for the error message. Releases (mathlib's, the reference
-    manual's) are tagged only on a subset of nightly dates, so walk back day
-    by day until a date carries both a lean nightly and the release.
+    downstream-lean4's master follows the nightlies; whenever a master commit
+    with toolchain nightly-D passes CI, `green-nightly-D` (and `green`) are
+    moved to it and lean4's `downstream-green` to D's commit. After the
+    toolchain moves past D, `green-nightly-D` is frozen at the last green
+    state for D, which is exactly the `green` a branch based on D got (or
+    would have got) merged into its adaptation branch.
+
+    Not every nightly goes green downstream, so walk back day by day until a
+    date carries both a lean nightly and a green branch.
     """
     one_day = datetime.timedelta(days=1)
     date = from_date
     for _ in range(MAX_LOOKBACK_DAYS + 1):
         lean_sha = tag_sha(gh, NIGHTLY_REPO, nightly_tag(date))
         if lean_sha:
-            rel_sha = tag_sha(gh, repo, tag_fn(date))
+            green_sha = branch_sha(gh, DOWNSTREAM_REPO, green_branch(date))
             # The ancestry check is redundant for dates at or before the
             # nightly found by find_nightly (master is linear), but cheap.
-            if rel_sha and is_ancestor(gh, lean_sha, mb_sha):
-                return nightly_tag(date), lean_sha, tag_fn(date), rel_sha
+            if green_sha and is_ancestor(gh, lean_sha, mb_sha):
+                return nightly_tag(date), lean_sha, green_branch(date), green_sha
         date -= one_day
     raise CimgrError(
-        f"no nightly with a {what} within "
+        f"no nightly with a green downstream-lean4 build within "
         f"{MAX_LOOKBACK_DAYS} days before {from_date}"
     )
 
 
-def find_nightly_with_mathlib(gh, mb_sha, from_date):
-    """Most recent nightly <= from_date that also has a mathlib4
-    nightly-testing release. Returns (tag, sha, mathlib_tag, mathlib_sha)."""
-    return find_nightly_with_release(
-        gh, mb_sha, from_date, MATHLIB_REPO, mathlib_tag,
-        "mathlib nightly-testing release",
-    )
+def open_prs_containing(gh, sha):
+    """Numbers of open lean4 PRs whose commits include `sha`.
 
-
-def find_nightly_with_refman(gh, mb_sha, from_date):
-    """Most recent nightly <= from_date that also has a reference-manual
-    build (a nightly-testing release of leanprover/reference-manual).
-    Returns (tag, sha, refman_tag, refman_sha)."""
-    return find_nightly_with_release(
-        gh, mb_sha, from_date, REFMAN_REPO, refman_tag,
-        "reference-manual nightly-testing release",
-    )
-
-
-def mathlib_deps(gh, ml_sha):
-    """Pinned revs of DEP_PACKAGES at mathlib commit `ml_sha`.
-
-    Reads mathlib's lake-manifest.json via the GitHub contents API and returns
-    an ordered {name: rev} for each requested package, in DEP_PACKAGES order;
-    a package absent from the manifest maps to None.
+    Uses the search API: the commits/<sha>/pulls endpoint only knows PRs
+    whose head branch lives in lean4 itself, and most PRs come from forks.
     """
     status, data = gh.get(
-        f"repos/{MATHLIB_REPO}/contents/lake-manifest.json?ref={ml_sha}"
+        f"search/issues?q={sha}+repo:{LEAN_REPO}+is:pr+is:open"
     )
-    if data is None:
-        raise CimgrError(
-            f"lake-manifest.json not found in {MATHLIB_REPO} at {ml_sha[:12]}"
-        )
-    manifest = json.loads(base64.b64decode(data["content"]).decode("utf-8"))
-    revs = {pkg["name"]: pkg.get("rev") for pkg in manifest.get("packages", [])}
-    return {name: revs.get(name) for name in DEP_PACKAGES}
+    return [item["number"] for item in (data or {}).get("items", [])]
+
+
+def adaptation_for(gh, sha):
+    """The downstream-lean4 adaptation branch of the open lean4 PR that
+    contains `sha`, as {"pr", "branch", "sha"}, or None.
+
+    Adaptation branches are named after the PR number and created by CI once
+    the PR carries the `downstream` label, is based on `downstream-green`
+    and has a toolchain release. Closed and merged PRs are ignored: their
+    adaptation branches have been merged or abandoned.
+    """
+    for number in open_prs_containing(gh, sha):
+        branch = adaptation_branch(number)
+        a_sha = branch_sha(gh, DOWNSTREAM_REPO, branch)
+        if a_sha:
+            return {"pr": number, "branch": branch, "sha": a_sha}
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -295,52 +294,43 @@ def gather_stats(gh, ref):
     sha, subject, commit_date = commit_info(gh, ref)
     mb_sha, mb_date, ahead, behind = merge_base(gh, sha)
     n_date, n_tag, n_sha = find_nightly(gh, mb_sha, mb_date)
-    m_tag, m_sha, ml_tag, ml_sha = find_nightly_with_mathlib(gh, mb_sha, n_date)
-    deps = mathlib_deps(gh, ml_sha)
-    r_tag, r_sha, rm_tag, rm_sha = find_nightly_with_refman(gh, mb_sha, n_date)
+    d_tag, d_sha, g_branch, g_sha = find_nightly_with_downstream(
+        gh, mb_sha, n_date
+    )
+    adaptation = adaptation_for(gh, sha)
     return {
         "commit": {"sha": sha, "subject": subject, "date": commit_date.isoformat()},
         "merge_base": {"sha": mb_sha, "ahead_by": ahead, "behind_by": behind},
         "nightly": {"tag": n_tag, "sha": n_sha},
-        "nightly_with_mathlib": {
-            "tag": m_tag,
-            "sha": m_sha,
-            "mathlib": {"tag": ml_tag, "sha": ml_sha, "deps": deps},
-        },
-        "nightly_with_refman": {
-            "tag": r_tag,
-            "sha": r_sha,
-            "reference_manual": {"tag": rm_tag, "sha": rm_sha},
+        "nightly_with_downstream": {
+            "tag": d_tag,
+            "sha": d_sha,
+            "downstream": {"branch": g_branch, "sha": g_sha},
+            "adaptation": adaptation,
         },
     }
-
-
-DEP_LABELS = {"batteries": "batteries", "Qq": "Qq (quote4)"}
 
 
 def render_stats(stats):
     short = lambda sha: sha[:12] if sha else "(absent)"
     c, mb = stats["commit"], stats["merge_base"]
-    n, m, r = stats["nightly"], stats["nightly_with_mathlib"], stats[
-        "nightly_with_refman"
-    ]
-    ml, rm = m["mathlib"], r["reference_manual"]
-    same = "  (same)" if m["tag"] == n["tag"] else ""
-    rsame = "  (same)" if r["tag"] == n["tag"] else ""
+    n, d = stats["nightly"], stats["nightly_with_downstream"]
+    ds = d["downstream"]
+    dsame = "  (same)" if d["tag"] == n["tag"] else ""
     lines = [
-        f"commit:              {short(c['sha'])}  {c['subject']} ({c['date']})",
-        f"merge base:          {short(mb['sha'])}  "
+        f"commit:                {short(c['sha'])}  {c['subject']} ({c['date']})",
+        f"merge base:            {short(mb['sha'])}  "
         f"({mb['ahead_by']} ahead, {mb['behind_by']} behind master)",
-        f"nightly:             {n['tag']}  {short(n['sha'])}",
-        f"nightly w/ mathlib:  {m['tag']}  {short(m['sha'])}{same}",
-        f"  mathlib4-nightly-testing: {ml['tag']}  {short(ml['sha'])}",
+        f"nightly:               {n['tag']}  {short(n['sha'])}",
+        f"nightly w/ downstream: {d['tag']}  {short(d['sha'])}{dsame}",
+        f"  downstream-lean4: {ds['branch']}  {short(ds['sha'])}",
     ]
-    for name, rev in ml.get("deps", {}).items():
-        lines.append(f"    {DEP_LABELS.get(name, name)}: {short(rev)}")
-    lines += [
-        f"nightly w/ refman:   {r['tag']}  {short(r['sha'])}{rsame}",
-        f"  reference-manual: {rm['tag']}  {short(rm['sha'])}",
-    ]
+    a = d.get("adaptation")
+    if a:
+        lines.append(
+            f"  adaptation branch: {a['branch']}  {short(a['sha'])}  "
+            f"(PR #{a['pr']})"
+        )
     return "\n".join(lines)
 
 
