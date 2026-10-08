@@ -116,6 +116,18 @@ scratch afterwards (an incremental build loses little). Normal tasks also
 overtake preemptable ones that are still queued. Use it for long, low-urgency
 work that must not hold up anything else.
 
+### `lowprio retag NAME --preemptable|--no-preemptable`
+
+Add or remove the `--preemptable` mark of a task that is queued or running.
+The change takes effect on the scheduler's next round: a running task that
+becomes preemptable is preempted at once if a normal task is waiting, and a
+queued task that loses the mark moves ahead of the preemptable ones.
+
+```
+$ lowprio retag nightly --no-preemptable
+marking nightly as not preemptable
+```
+
 ### `lowprio waitfor [-f] [NAME...]`
 
 Block until the named tasks have finished, or until the whole queue is empty

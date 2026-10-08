@@ -13,6 +13,7 @@ Commands:
     lowprio waitfor [NAME...]        block until those tasks (or all) have finished
     lowprio queue           show the running task, the queue and recent results
     lowprio cancel NAME     drop a queued task or kill a running one
+    lowprio retag NAME --[no-]preemptable   change whether a task may be preempted
 
 Memory-hungry but unimportant jobs (a `lake build`, a batch script) can drive
 a machine into swapless reclaim thrash long before anything is OOM-killed:
@@ -41,7 +42,8 @@ Two heavy jobs at once are worse than two in a row, so `schedule` queues
 commands for a scheduler daemon that runs them inside the group one after
 the other, each in a child cgroup of its own. A task marked `--preemptable`
 is killed and requeued whenever a normal task arrives, so a long low-value
-build never blocks a short important one. The daemon starts on demand and
+build never blocks a short important one; `retag` adds or removes the mark
+later. The daemon starts on demand and
 exits when the queue is empty.
 
 Cgroups are in-kernel state and vanish on reboot; `run` recreates the group
@@ -90,7 +92,7 @@ MAX_KILLS = 3  # kills by the watchdog or the memory cap before a task is given 
 RETRY_AFTER = 60  # seconds to wait before restarting a task that was killed
 
 SUBCOMMANDS = ("run", "setup", "status", "kill", "watch",
-               "schedule", "waitfor", "queue", "cancel", "_scheduler")
+               "schedule", "waitfor", "queue", "cancel", "retag", "_scheduler")
 
 
 class LowprioError(Exception):
@@ -619,6 +621,10 @@ class Scheduler:
             name = path.read_text().strip()
             path.unlink()
             self.cancel(name)
+        for path in sorted(spool.glob("retag-*.json")):
+            request = json.loads(path.read_text())
+            path.unlink()
+            self.retag(request["name"], request["preemptable"])
 
     def names(self):
         names = {t["name"] for t in self.queue}
@@ -639,6 +645,16 @@ class Scheduler:
                     break
             else:
                 self.log(f"{name}: cancel ignored, no such task")
+
+    def retag(self, name, preemptable):
+        """Change the mark only; `preempt` and `dispatch` act on it next."""
+        active = [self.running] + self.queue if self.running else self.queue
+        task = next((t for t in active if t["name"] == name), None)
+        if task is None:
+            self.log(f"{name}: retag ignored, no such task")
+            return
+        task["preemptable"] = preemptable
+        self.log(f"{name}: now {'preemptable' if preemptable else 'not preemptable'}")
 
     # -- the running task -------------------------------------------------- #
     def cgroup(self, task):
@@ -906,6 +922,18 @@ def cmd_cancel(args):
     return 0
 
 
+def cmd_retag(args):
+    with sched_lock():
+        state = read_state()
+        if args.name not in active_names(state):
+            raise LowprioError(f"no queued or running task called {args.name}")
+        write_json(SCHED_DIR / "spool" / f"retag-{time.time_ns()}.json",
+                   {"name": args.name, "preemptable": args.preemptable})
+        ensure_scheduler(args.root)
+    print(f"marking {args.name} as {'preemptable' if args.preemptable else 'not preemptable'}")
+    return 0
+
+
 def cmd_waitfor(args):
     follow = None
     while True:
@@ -1079,6 +1107,18 @@ def build_parser():
     cancel = sub.add_parser("cancel", help="drop a queued task or kill a running one")
     cancel.add_argument("name", metavar="NAME")
     cancel.set_defaults(func=cmd_cancel)
+
+    retag = sub.add_parser(
+        "retag", help="mark a queued or running task as preemptable or not",
+        description="Add or remove the --preemptable mark of a queued or running "
+                    "task. A running task that becomes preemptable is preempted "
+                    "at once if a normal task is waiting.",
+    )
+    retag.add_argument("name", metavar="NAME")
+    mark = retag.add_mutually_exclusive_group(required=True)
+    mark.add_argument("--preemptable", dest="preemptable", action="store_true", default=None)
+    mark.add_argument("--no-preemptable", dest="preemptable", action="store_false")
+    retag.set_defaults(func=cmd_retag)
 
     daemon = sub.add_parser("_scheduler", help=argparse.SUPPRESS)
     daemon.set_defaults(func=cmd_scheduler)

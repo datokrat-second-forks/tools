@@ -576,6 +576,48 @@ class SchedulerTests(CgroupTestCase):
         self.assertEqual([r[0] for r in self.results()], ["p1", "p2"])
         self.assertEqual(self.sched.done[0]["restarts"], 0)
 
+    def retag(self, name, preemptable):
+        flag = "--preemptable" if preemptable else "--no-preemptable"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = lp.main(["--root", str(self.root), "retag", name, flag])
+        self.assertEqual(code, 0)
+
+    def test_a_running_task_marked_preemptable_is_preempted(self):
+        self.schedule("slow", f"echo slow-start >> {self.out}; sleep 5")
+        self.run_until_running("slow")
+        self.schedule("urgent", f"echo urgent >> {self.out}")
+        self.sched.tick()
+        self.assertEqual(self.sched.running["name"], "slow")  # not yet preemptable
+        self.retag("slow", True)
+        self.run_until_running("urgent")
+        self.assertEqual(self.sched.queue[0]["note"], "preempted by urgent")
+        self.assertTrue(self.sched.queue[0]["preemptable"])
+        self.run_until_running("slow")
+        self.sched.cancel("slow")
+
+    def test_a_running_task_no_longer_preemptable_is_left_alone(self):
+        self.schedule("slow", "sleep 0.3", preemptable=True)
+        self.run_until_running("slow")
+        self.retag("slow", False)
+        self.schedule("urgent", "true")
+        self.run_until_idle()
+        self.assertEqual([r[0] for r in self.results()], ["slow", "urgent"])
+        self.assertEqual(self.sched.done[0]["restarts"], 0)
+
+    def test_retagging_queued_tasks_changes_their_order(self):
+        self.schedule("a", f"echo a >> {self.out}")
+        self.schedule("b", f"echo b >> {self.out}", preemptable=True)
+        self.retag("a", True)
+        self.retag("b", False)
+        self.run_until_idle()
+        self.assertEqual(self.out.read_text().split(), ["b", "a"])
+
+    def test_retag_of_an_unknown_task_is_an_error(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lp.main(["--root", str(self.root), "retag", "ghost", "--preemptable"]), 1)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            lp.main(["--root", str(self.root), "retag", "ghost"])  # a mark is required
+
     # -- cancel ------------------------------------------------------------ #
     def test_cancel_drops_a_queued_task_and_kills_a_running_one(self):
         self.schedule("runner", "sleep 5")
