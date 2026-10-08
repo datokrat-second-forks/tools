@@ -10,6 +10,7 @@ Note: I'm using these inside a heavily restrained sandbox, and they were develop
 | Tool | Description |
 | --- | --- |
 | [`tmgr`](tmgr/) | A small tmux session manager: fuzzy-switch between sessions with `fzf` (most-recently-used first), attach by name, and remove stale ones; tracks each with a `.session` file (creation time + description) and an optional `.sessionlog`. |
+| [`cresume`](cresume/) | Fuzzy-resume a Claude Code session: an `fzf` picker over every non-running session on disk (all projects, most-recently-active first, with a preview of the conversation's tail) that runs `claude --resume <id>` in the session's own directory. |
 | [`diffkit`](diffkit/) | Three composable tools for Git diffs: `structured-diff` emits a diff as JSON, `filter-diff` keeps/drops changed lines by pattern, and `render-diff` turns the result into a unified-view HTML page. |
 | [`floodgate`](floodgate/) | Review a branch diff in the browser: serves an HTML diff with per-hunk accept/reject/skip buttons, persists marks to a `.review` file so reviews are resumable, and supports bulk-marking via diffkit's `filter-diff`. |
 | [`leansnip`](leansnip/) | Manage VSCode Lean 4 snippets from a single git repo: keeps `lean4.json` in a repo you own and symlinks it into each installed editor's user-snippets dir, so the repo stays the source of truth while VSCode edits write straight back. |

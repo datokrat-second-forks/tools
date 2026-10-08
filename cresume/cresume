@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""cresume - fuzzy-pick a Claude Code session on disk and resume it.
+
+Lists every Claude Code session transcript under ~/.claude/projects/ (all
+projects, not just the current directory), most-recently-active first, skips
+the ones that are running right now, and resumes the picked one with
+`claude --resume <id>` from the directory it belongs to.
+
+Usage:
+    cresume [--query STR] [--print] [-- CLAUDE_ARGS...]
+
+See README.md for details.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+# Claude Code itself honours $CLAUDE_CONFIG_DIR; so do we (the tests rely on it).
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+PROJECTS_DIR = CLAUDE_DIR / "projects"
+LIVE_DIR = CLAUDE_DIR / "sessions"
+
+# Metadata records are written as `{"type":"<kind>",...}`; conversation records
+# start with other keys. Matching this prefix on raw bytes lets the listing skip
+# JSON-decoding the (often many-megabyte) bulk of each transcript.
+META_PREFIX = b'{"type":"'
+META_KINDS = {"custom-title", "agent-name", "ai-title", "relocated", "last-prompt"}
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+def die(msg, code=1):
+    print(f"cresume: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def require(cmd):
+    if shutil.which(cmd) is None:
+        die(f"required command '{cmd}' not found on PATH")
+
+
+def rel_age(epoch):
+    """Compact 'time since' label for a Unix epoch: 5s, 3m, 2h, 4d."""
+    secs = max(0, int(datetime.now().timestamp() - epoch))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    if secs < 86400:
+        return f"{secs // 3600}h"
+    return f"{secs // 86400}d"
+
+
+def fmt_ts(value):
+    """Render an ISO timestamp (as found in transcripts) in local time."""
+    if not value:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def one_line(text, width=None):
+    text = " ".join((text or "").split())
+    if width and len(text) > width:
+        text = text[: width - 1] + "…"
+    return text
+
+
+def tilde(path):
+    home = str(Path.home())
+    if path == home or path.startswith(home + "/"):
+        return "~" + path[len(home):]
+    return path
+
+
+def project_key(path):
+    """The directory name Claude Code files a cwd's transcripts under: every
+    non-alphanumeric character becomes '-'."""
+    return "".join(c if c.isascii() and c.isalnum() else "-" for c in path)
+
+
+# --------------------------------------------------------------------------- #
+# Transcripts
+# --------------------------------------------------------------------------- #
+def prompt_text(rec):
+    """The text of a prompt the human typed, or None for anything else (tool
+    results, meta/command wrappers, task notifications, compaction summaries)."""
+    if rec.get("type") != "user" or rec.get("isMeta") or rec.get("isCompactSummary"):
+        return None
+    if (rec.get("origin") or {}).get("kind", "human") != "human":
+        return None
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content
+                            if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(content, str):
+        return None
+    content = content.strip()
+    # <command-name>, <local-command-stdout>, <system-reminder>, ... wrappers.
+    if not content or content.startswith("<"):
+        return None
+    return content
+
+
+def assistant_text(rec):
+    if rec.get("type") != "assistant":
+        return None
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content.strip() or None
+    if isinstance(content, list):
+        text = "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+        return text.strip() or None
+    return None
+
+
+def scan(path):
+    """Summarize a transcript cheaply: the first cwd/branch/timestamp/prompt
+    plus the latest of each metadata record. Conversation records are only
+    decoded until the first prompt is found. Returns None for a transcript
+    without any conversation (e.g. one opened and closed immediately)."""
+    info = {"id": path.stem, "path": path, "cwd": None, "branch": None,
+            "created": None, "first_prompt": None, "has_messages": False}
+    meta = {}
+    with open(path, "rb") as f:
+        for raw in f:
+            if raw.startswith(META_PREFIX):
+                kind = raw[len(META_PREFIX):].split(b'"', 1)[0].decode(errors="replace")
+                if kind in META_KINDS:
+                    try:
+                        meta[kind] = json.loads(raw)
+                    except ValueError:
+                        pass
+                continue
+            if info["first_prompt"] is not None:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if rec.get("type") in ("user", "assistant"):
+                info["has_messages"] = True
+            info["cwd"] = info["cwd"] or rec.get("cwd")
+            info["branch"] = info["branch"] or rec.get("gitBranch")
+            info["created"] = info["created"] or rec.get("timestamp")
+            info["first_prompt"] = prompt_text(rec)
+    if not info["has_messages"]:
+        return None
+    info["title"] = (
+        (meta.get("custom-title") or {}).get("customTitle")
+        or (meta.get("agent-name") or {}).get("agentName")
+        or (meta.get("ai-title") or {}).get("aiTitle")
+        or info["first_prompt"]
+        or "(no prompt)"
+    )
+    info["last_prompt"] = (meta.get("last-prompt") or {}).get("lastPrompt")
+    info["relocated"] = (meta.get("relocated") or {}).get("relocatedCwd")
+    info["resume_dir"] = resume_dir(path, info["cwd"], info["relocated"])
+    info["mtime"] = path.stat().st_mtime
+    return info
+
+
+def resume_dir(path, cwd, relocated):
+    """The directory to run `claude --resume` from. `claude` only finds a
+    session in the project directory of its cwd, so prefer whichever candidate
+    maps to the directory the transcript actually lives in. A relocated
+    session's transcript has moved to its new cwd's project directory."""
+    candidates = [c for c in (relocated, cwd) if c]
+    for c in candidates:
+        if project_key(c) == path.parent.name:
+            return c
+    return candidates[0] if candidates else None
+
+
+def running_ids():
+    """Ids of sessions with a live `claude` process. Each process keeps a
+    sessions/<pid>.json; those files outlive their process, so a pid only
+    counts if it is alive and started when the file says (pids get reused)."""
+    out = set()
+    if not LIVE_DIR.is_dir():
+        return out
+    for f in LIVE_DIR.glob("*.json"):
+        try:
+            data = json.loads(f.read_text())
+            stat = Path(f"/proc/{int(data['pid'])}/stat").read_text()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        # Field 22 (starttime); the command name in parens may contain spaces.
+        fields = stat.rsplit(")", 1)[-1].split()
+        if len(fields) > 19 and fields[19] == str(data.get("procStart")):
+            out.add(data.get("sessionId"))
+    return out
+
+
+def all_sessions():
+    """Non-running sessions across all projects, most-recently-active first."""
+    if not PROJECTS_DIR.is_dir():
+        return []
+    live = running_ids()
+    out = []
+    for path in PROJECTS_DIR.glob("*/*.jsonl"):
+        if path.stem in live:
+            continue
+        try:
+            info = scan(path)
+        except OSError:
+            continue
+        if info:
+            out.append(info)
+    out.sort(key=lambda s: (-s["mtime"], s["id"]))  # newest first, then id for stability
+    return out
+
+
+def find_session(session_id):
+    for path in PROJECTS_DIR.glob(f"*/{session_id}.jsonl"):
+        return path
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Picker
+# --------------------------------------------------------------------------- #
+def pick_session(sessions, query=None):
+    """Fuzzy-pick a session and return its id (or None if cancelled). The id is
+    a hidden first field (for the preview and for parsing); the aligned display
+    goes in field 2."""
+    dirs = [tilde(s["resume_dir"] or "?") for s in sessions]
+    width = min(max(len(d) for d in dirs), 40)
+    lines = []
+    for s, d in zip(sessions, dirs):
+        display = f"{rel_age(s['mtime']):<4} {d:<{width}}  {one_line(s['title'], 120)}"
+        lines.append(f"{s['id']}\t{display}")
+    choice = pick(lines, with_nth="2", query=query)
+    return choice.split("\t", 1)[0] if choice else None
+
+
+def pick(lines, preview="_preview", prompt="session> ", with_nth="1,2", key="1",
+         query=None):
+    """Pick one of `lines` (tab-separated fields). `with_nth` selects which
+    fields fzf shows; `key` is the field index handed to the `preview`
+    subcommand. `query`, if given, pre-fills fzf's search box. Returns the full
+    chosen line."""
+    if shutil.which("fzf"):
+        self_path = os.path.realpath(sys.argv[0])
+        preview_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(self_path)} {preview} {{{key}}}"
+        )
+        fzf_args = [
+            "fzf",
+            "--delimiter", "\t",
+            "--with-nth", with_nth,
+            "--prompt", prompt,
+            # fzf's default scheme assumes a dark terminal and tints the
+            # gutter (bg+), which shows as a black strip on a light one.
+            # -1 = terminal default, so it blends in either way.
+            "--color", "gutter:-1",
+            "--preview", preview_cmd,
+            "--preview-window", "right,55%,wrap",
+        ]
+        if query:
+            fzf_args += ["--query", query]
+        res = subprocess.run(
+            fzf_args,
+            input="\n".join(lines),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        if res.returncode != 0:  # 130 == user cancelled
+            return None
+        return res.stdout.strip() or None
+
+    # Fallback when fzf is unavailable: render the same fields `with_nth` shows.
+    print("(fzf not found - falling back to a numbered list)\n")
+    shown = [int(x) for x in with_nth.split(",")]
+    for i, ln in enumerate(lines, 1):
+        cols = ln.split("\t")
+        text = "  ".join(cols[f - 1] for f in shown if 0 < f <= len(cols))
+        print(f"  {i:2}. {text}")
+    try:
+        raw = input("\nselect number (blank to cancel): ").strip()
+    except EOFError:
+        return None
+    if not raw.isdigit() or not (1 <= int(raw) <= len(lines)):
+        return None
+    return lines[int(raw) - 1]
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+def cmd_resume(args):
+    sessions = all_sessions()
+    if not sessions:
+        print(f"No resumable Claude sessions under {PROJECTS_DIR}.", file=sys.stderr)
+        return 1
+    session_id = pick_session(sessions, query=args.query)
+    if not session_id:
+        return 1
+    s = next(s for s in sessions if s["id"] == session_id)
+    cwd = s["resume_dir"]
+    if not cwd:
+        die(f"session {session_id} records no working directory")
+    if args.print:
+        print(f"{session_id}\t{cwd}")
+        return 0
+    if not os.path.isdir(cwd):
+        die(f"session {session_id} belongs to {cwd}, which no longer exists")
+    require("claude")
+    claude_args = args.claude_args
+    if claude_args[:1] == ["--"]:
+        claude_args = claude_args[1:]
+    print(f"cresume: resuming {session_id} in {cwd}", file=sys.stderr)
+    os.chdir(cwd)
+    os.execvp("claude", ["claude", "--resume", session_id, *claude_args])
+
+
+def cmd_preview(args):
+    """Hidden: render the fzf preview pane for a session id."""
+    path = find_session(args.id)
+    if not path:
+        print(f"(no transcript for {args.id})")
+        return
+    info = scan(path)
+    if not info:
+        print("(empty session)")
+        return
+
+    prompts, exchanges = 0, []
+    with open(path, "rb") as f:
+        for raw in f:
+            if raw.startswith(META_PREFIX):
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if rec.get("isSidechain"):
+                continue
+            text = prompt_text(rec)
+            if text:
+                prompts += 1
+                exchanges.append(("you", text))
+                continue
+            text = assistant_text(rec)
+            if text:
+                exchanges.append(("claude", text))
+
+    print(one_line(info["title"]))
+    print()
+    print(f"  id       : {info['id']}")
+    print(f"  dir      : {info['resume_dir']}")
+    if info["relocated"] and info["cwd"] != info["resume_dir"]:
+        print(f"  started  : in {info['cwd']}")
+    if info["branch"]:
+        print(f"  branch   : {info['branch']}")
+    print(f"  created  : {fmt_ts(info['created'])}")
+    print(f"  active   : last {rel_age(info['mtime'])} ago")
+    print(f"  prompts  : {prompts}")
+    print(f"  size     : {path.stat().st_size / 1e6:.1f} MB")
+    if info["first_prompt"]:
+        print()
+        print("  ── first prompt ──")
+        print(f"  {one_line(info['first_prompt'], 500)}")
+
+    # The tail of the conversation, so you can see where it left off.
+    if exchanges:
+        print()
+        print("  ── last messages ──")
+        for who, text in exchanges[-6:]:
+            print(f"  {who + ':':<8}{one_line(text, 400)}")
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="cresume",
+        description="Fuzzy-pick a non-running Claude Code session and resume it "
+                    "from its directory. Arguments after `--` go to claude.",
+    )
+    p.add_argument("--query", metavar="STR", help="pre-fill the search")
+    p.add_argument("--print", action="store_true",
+                   help="print '<id>\\t<dir>' of the picked session instead of resuming")
+    p.add_argument("claude_args", nargs=argparse.REMAINDER,
+                   help="extra arguments for claude, after `--` (e.g. -- --fork-session)")
+    p.set_defaults(func=cmd_resume)
+    return p
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_preview"]:  # hidden helper for fzf
+        pp = argparse.ArgumentParser(prog="cresume _preview")
+        pp.add_argument("id")
+        args = pp.parse_args(argv[1:])
+        sys.exit(cmd_preview(args) or 0)
+    args = build_parser().parse_args(argv)
+    sys.exit(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    main()
