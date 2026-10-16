@@ -646,9 +646,11 @@ class SchedulerTests(CgroupTestCase):
             events = self.root / "lowprio" / "memory.events"
             kills = int(events.read_text().split()[-1]) + 1 if events.exists() else 1
             events.write_text(f"low 0\nhigh 0\nmax 9\noom 0\noom_kill 0\noom_group_kill {kills}\n")
-        os.kill(self.sched.pid, signal.SIGKILL)
+        pid = self.sched.pid
+        os.kill(pid, signal.SIGKILL)
         deadline = time.monotonic() + 5
-        while self.sched.running and time.monotonic() < deadline:
+        # Not `while running`: with no retry pause the task restarts in the same tick.
+        while self.sched.pid == pid and time.monotonic() < deadline:
             self.sched.tick()
             time.sleep(0.02)
 
