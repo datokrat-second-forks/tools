@@ -618,6 +618,57 @@ class SchedulerTests(CgroupTestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             lp.main(["--root", str(self.root), "retag", "ghost"])  # a mark is required
 
+    # -- pause ------------------------------------------------------------- #
+    def cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(lp.main(["--root", str(self.root), *argv]), 0)
+        return out.getvalue()
+
+    def tick_for(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.scheduler().tick()
+            time.sleep(0.02)
+
+    def test_pause_stops_a_preemptable_task_and_resume_restarts_it(self):
+        self.schedule("slow", f"echo slow-start >> {self.out}; sleep 5", preemptable=True)
+        self.run_until_running("slow")
+        self.wait_for_output("slow-start")
+        pid = self.sched.pid
+        self.assertIn("stopping slow", self.cli("pause"))
+        self.tick_for(0.2)
+        self.assertIsNone(self.sched.running)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertEqual(self.sched.queue[0]["note"], "stopped by pause")
+        self.cli("resume")
+        self.run_until_running("slow")
+        self.assertEqual(self.sched.running["restarts"], 1)
+        self.sched.cancel("slow")
+
+    def test_pause_lets_a_normal_task_finish_but_starts_nothing_new(self):
+        self.schedule("first", f"sleep 0.3; echo first >> {self.out}")
+        self.schedule("second", f"echo second >> {self.out}")
+        self.schedule("low", f"echo low >> {self.out}", preemptable=True)
+        self.run_until_running("first")
+        self.assertIn("first keeps running", self.cli("pause"))
+        self.schedule("late", f"echo late >> {self.out}")
+        self.tick_for(0.6)
+        self.assertEqual(self.out.read_text().split(), ["first"])
+        self.assertEqual([t["name"] for t in self.sched.queue], ["second", "low", "late"])
+        self.assertIn("paused:", self.cli("queue"))
+        self.cli("resume")
+        self.run_until_idle()
+        self.assertEqual(self.out.read_text().split(), ["first", "second", "late", "low"])
+        self.assertNotIn("paused:", self.cli("queue"))
+
+    def test_pause_and_resume_are_idempotent(self):
+        self.assertEqual(self.cli("resume"), "the queue is not paused\n")
+        self.assertEqual(self.cli("pause"), "paused\n")
+        self.assertIn("already paused", self.cli("pause"))
+        self.assertEqual(self.cli("resume"), "resumed\n")
+
     # -- cancel ------------------------------------------------------------ #
     def test_cancel_drops_a_queued_task_and_kills_a_running_one(self):
         self.schedule("runner", "sleep 5")

@@ -14,6 +14,8 @@ Commands:
     lowprio queue           show the running task, the queue and recent results
     lowprio cancel NAME     drop a queued task or kill a running one
     lowprio retag NAME --[no-]preemptable   change whether a task may be preempted
+    lowprio pause           start nothing new and stop preemptable tasks until resumed
+    lowprio resume          undo `pause`
 
 Memory-hungry but unimportant jobs (a `lake build`, a batch script) can drive
 a machine into swapless reclaim thrash long before anything is OOM-killed:
@@ -43,7 +45,8 @@ commands for a scheduler daemon that runs them inside the group one after
 the other, each in a child cgroup of its own. A task marked `--preemptable`
 is killed and requeued whenever a normal task arrives, so a long low-value
 build never blocks a short important one; `retag` adds or removes the mark
-later. The daemon starts on demand and
+later. `pause` holds the queue: nothing new starts and a running preemptable
+task is stopped, until `resume`. The daemon starts on demand and
 exits when the queue is empty.
 
 Cgroups are in-kernel state and vanish on reboot; `run` recreates the group
@@ -92,7 +95,8 @@ MAX_KILLS = 3  # kills by the watchdog or the memory cap before a task is given 
 RETRY_AFTER = 60  # seconds to wait before restarting a task that was killed
 
 SUBCOMMANDS = ("run", "setup", "status", "kill", "watch",
-               "schedule", "waitfor", "queue", "cancel", "retag", "_scheduler")
+               "schedule", "waitfor", "queue", "cancel", "retag",
+               "pause", "resume", "_scheduler")
 
 
 class LowprioError(Exception):
@@ -522,6 +526,14 @@ def read_state():
         return {"scheduler": None, "running": None, "queued": [], "done": []}
 
 
+def paused_since():
+    """When the queue was paused, as an ISO timestamp, or None if it is not."""
+    try:
+        return (SCHED_DIR / "paused").read_text().strip()
+    except OSError:
+        return None
+
+
 def spooled_tasks():
     """Requests the daemon has not absorbed yet, oldest first."""
     tasks = []
@@ -577,6 +589,7 @@ class Scheduler:
         self.log = log or (lambda message: None)
         self.queue, self.running, self.done, self.pid = [], None, [], None
         self.marks = (0, 0)
+        self.was_paused = False
         self.recover()
 
     # -- persistence ------------------------------------------------------- #
@@ -597,6 +610,10 @@ class Scheduler:
         })
 
     def tick(self):
+        paused = paused_since() is not None
+        if paused != self.was_paused:
+            self.log("queue paused" if paused else "queue resumed")
+            self.was_paused = paused
         self.absorb()
         self.reap()
         self.preempt()
@@ -665,7 +682,7 @@ class Scheduler:
         return [t for t in self.queue if t.get("not_before", 0) <= time.time()]
 
     def dispatch(self):
-        if self.running:
+        if self.running or paused_since():
             return
         eligible = self.eligible()
         if not eligible:
@@ -776,13 +793,17 @@ class Scheduler:
         task = self.running
         if not task or not task["preemptable"]:
             return
-        urgent = next((t for t in self.eligible() if not t["preemptable"]), None)
-        if urgent is None:
-            return
+        if paused_since():
+            why = "stopped by pause"
+        else:
+            urgent = next((t for t in self.eligible() if not t["preemptable"]), None)
+            if urgent is None:
+                return
+            why = f"preempted by {urgent['name']}"
         self.stop_running()
-        self.requeue(task, f"preempted by {urgent['name']}")
-        self.note_in_log(task, f"preempted by {urgent['name']}; will restart")
-        self.log(f"{task['name']}: preempted by {urgent['name']}")
+        self.requeue(task, why)
+        self.note_in_log(task, f"{why}; will restart")
+        self.log(f"{task['name']}: {why}")
 
     def requeue(self, task, note):
         task.update(state="queued", restarts=task.get("restarts", 0) + 1, note=note,
@@ -934,8 +955,39 @@ def cmd_retag(args):
     return 0
 
 
+def cmd_pause(args):
+    with sched_lock():
+        since = paused_since()
+        if not since:
+            (SCHED_DIR / "paused").write_text(now_iso() + "\n")
+        running = read_state()["running"]
+    if since:
+        print(f"the queue is already paused (since {clock(since)})")
+    elif running and running["preemptable"]:
+        print(f"paused; stopping {running['name']}, which restarts on resume")
+    elif running:
+        print(f"paused; {running['name']} keeps running until it finishes")
+    else:
+        print("paused")
+    return 0
+
+
+def cmd_resume(args):
+    with sched_lock():
+        if not paused_since():
+            print("the queue is not paused")
+            return 0
+        (SCHED_DIR / "paused").unlink()
+        state = read_state()
+        if state["queued"] or spooled_tasks():
+            ensure_scheduler(args.root)
+    print("resumed")
+    return 0
+
+
 def cmd_waitfor(args):
     follow = None
+    warned = False
     while True:
         state = read_state()
         names = args.names or [t["name"] for t in
@@ -949,6 +1001,10 @@ def cmd_waitfor(args):
         pending = [t for t in tasks.values() if t["state"] not in FINAL_STATES]
         if not pending:
             break
+        if not warned and paused_since() and any(t["state"] == "queued" for t in pending):
+            print("lowprio: the queue is paused; queued tasks wait for 'lowprio resume'",
+                  file=sys.stderr)
+            warned = True
         if scheduler_pid() is None:
             with sched_lock():
                 ensure_scheduler(args.root)
@@ -974,6 +1030,9 @@ def cmd_queue(args):
     state = read_state()
     pid = scheduler_pid()
     print(f"scheduler: {'running (pid %d)' % pid if pid else 'idle'}")
+    since = paused_since()
+    if since:
+        print(f"paused:    since {clock(since)}; nothing new starts until 'lowprio resume'")
     running = state["running"]
     print("running:" if running else "running:   nothing")
     if running:
@@ -1119,6 +1178,17 @@ def build_parser():
     mark.add_argument("--preemptable", dest="preemptable", action="store_true", default=None)
     mark.add_argument("--no-preemptable", dest="preemptable", action="store_false")
     retag.set_defaults(func=cmd_retag)
+
+    pause = sub.add_parser(
+        "pause", help="start no new tasks and stop preemptable ones until resumed",
+        description="Pause the queue: no queued task starts, and a running "
+                    "preemptable task is stopped and requeued. A running normal "
+                    "task finishes. The pause lasts until 'lowprio resume'.",
+    )
+    pause.set_defaults(func=cmd_pause)
+
+    resume = sub.add_parser("resume", help="undo 'pause'")
+    resume.set_defaults(func=cmd_resume)
 
     daemon = sub.add_parser("_scheduler", help=argparse.SUPPRESS)
     daemon.set_defaults(func=cmd_scheduler)

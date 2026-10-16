@@ -128,6 +128,23 @@ $ lowprio retag nightly --no-preemptable
 marking nightly as not preemptable
 ```
 
+### `lowprio pause`, `lowprio resume`
+
+`pause` holds the queue, for instance to free the machine for interactive
+work. No queued task starts, including tasks scheduled while paused. A
+running preemptable task is stopped and requeued with the note `stopped by
+pause`, so it starts again from scratch after `resume`. A running normal task
+is left to finish. `queue` shows the pause, and `waitfor` says once that it is
+waiting on a paused queue. The pause lasts until `resume`, also across
+scheduler restarts, but not across a reboot.
+
+```
+$ lowprio pause
+paused; stopping nightly, which restarts on resume
+$ lowprio resume
+resumed
+```
+
 ### `lowprio waitfor [-f] [NAME...]`
 
 Block until the named tasks have finished, or until the whole queue is empty
@@ -260,7 +277,9 @@ waiting while a preemptable one runs. If so it kills the running task, waits
 for it to be gone, and puts it back in the queue at its original position
 with the note `preempted by NAME`. Normal tasks are dispatched before
 preemptable ones regardless of arrival order; among tasks of the same kind
-the order is first come, first served.
+the order is first come, first served. While the queue is paused, the
+daemon dispatches nothing and treats a running preemptable task as preempted
+by the pause. It keeps running, so that it notices `resume` at once.
 
 **Killed from outside.** A task can also die by a signal the scheduler did not
 send. The daemon tells three cases apart. If the watchdog's log gained a kill
