@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>diffscope</title>
+<style>
+/* Palette and components follow floodgate's look (GitHub-like, light). */
+:root { color-scheme: light; --hdr: 0px; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.5 -apple-system, Segoe UI, Roboto, sans-serif;
+       background: #f6f8fa; color: #1f2328; }
+header.page { padding: 12px 24px; border-bottom: 1px solid #d0d7de;
+              background: #fff; position: sticky; top: 0; z-index: 5; }
+header.page h1 { margin: 0; font-size: 16px; font-weight: 600; white-space: nowrap; }
+header.page .meta { color: #57606a; font-size: 13px; margin-top: 6px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.row + .row { margin-top: 8px; }
+.field { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #57606a; }
+.field label { font-weight: 600; }
+input[type=text], select { font: inherit; font-size: 13px; padding: 3px 8px;
+       border: 1px solid #d0d7de; border-radius: 6px; background: #fff; color: #1f2328; }
+input[type=text]:focus, select:focus { outline: 2px solid #0969da; outline-offset: -1px;
+       border-color: #0969da; }
+input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+#repo { width: 34em; max-width: 60vw; }
+#before, #after { width: 15em; }
+#filter, #exclude { width: 16em; }
+button { font: inherit; font-size: 12px; padding: 3px 10px; cursor: pointer;
+         border: 1px solid #d0d7de; border-radius: 6px; background: #f6f8fa; color: #1f2328; }
+button:hover { background: #eef1f4; }
+button.primary { background: #1f883d; border-color: #1a7f37; color: #fff; font-weight: 600; }
+button.primary:hover { background: #1a7f37; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.seg button:last-child { border-radius: 0 6px 6px 0; }
+.seg button.on { background: #0969da; border-color: #0969da; color: #fff; position: relative; }
+.check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #57606a;
+         cursor: pointer; user-select: none; }
+.sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+       color: #0969da; }
+.subj { color: #1f2328; }
+.adds { color: #1a7f37; font-weight: 600; }
+.dels { color: #cf222e; font-weight: 600; }
+.layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); align-items: start; }
+.layout.notree { grid-template-columns: minmax(0, 1fr); }
+.layout.notree aside { display: none; }
+aside { position: sticky; top: var(--hdr); max-height: calc(100vh - var(--hdr));
+        overflow: auto; padding: 12px 0 12px 16px; font-size: 13px; }
+aside ul { list-style: none; margin: 0; padding: 0; }
+aside li > ul { padding-left: 12px; }
+.tdir { color: #57606a; padding: 1px 6px; white-space: nowrap; overflow: hidden;
+        text-overflow: ellipsis; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px; cursor: pointer; user-select: none; }
+.tdir { display: flex; align-items: center; }
+.tdir .dn { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.tdir::before { content: "▾ "; white-space: pre; }
+.texcl { visibility: hidden; font-size: 10px; padding: 0 5px; line-height: 16px; margin-left: 4px;
+         color: #cf222e; background: #fff; border-color: #d0d7de; }
+.tdir:hover .texcl { visibility: visible; }
+.texcl:hover { background: #ffebe9; border-color: #ff8182; }
+code.x { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: #eaeef2;
+         padding: 0 4px; border-radius: 4px; }
+.tdir.closed::before { content: "▸ "; }
+.tdir.closed + ul { display: none; }
+.tfile { display: flex; gap: 6px; align-items: baseline; padding: 1px 6px; border-radius: 6px;
+         cursor: pointer; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+         font-size: 12px; }
+.tfile:hover { background: #eaeef2; }
+.tfile.current { background: #ddf4ff; }
+.tfile .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.tfile .ct { font-size: 11px; white-space: nowrap; }
+.st { font-size: 10px; font-weight: 700; width: 1.2em; text-align: center; flex: none; }
+.st-added { color: #1a7f37; } .st-deleted { color: #cf222e; } .st-renamed, .st-copied { color: #8250df; }
+.st-modified, .st-mode { color: #9a6700; }
+main { padding: 12px 24px 40vh 16px; min-width: 0; }
+.banner { background: #fff8c5; border: 1px solid #d4a72c; color: #633c01;
+          padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; white-space: pre-wrap; }
+.banner.err { background: #ffebe9; border-color: #ff8182; color: #82071e; }
+.note { color: #57606a; font-style: italic; padding: 8px 12px; }
+.file { border: 1px solid #d0d7de; border-radius: 6px; margin-bottom: 16px;
+        background: #fff; overflow: clip; scroll-margin-top: calc(var(--hdr) + 8px); }
+.file > summary { list-style: none; cursor: pointer; padding: 8px 12px;
+                  background: #f6f8fa; border-bottom: 1px solid #d0d7de;
+                  display: flex; align-items: center; gap: 8px;
+                  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                  font-size: 13px; position: sticky; top: var(--hdr); z-index: 2; }
+.file:not([open]) > summary { border-bottom: none; }
+.file > summary::-webkit-details-marker { display: none; }
+.file > summary::before { content: "▾"; color: #57606a; }
+.file:not([open]) > summary::before { content: "▸"; }
+.path { font-weight: 600; word-break: break-all; }
+.path .old { color: #57606a; font-weight: 400; }
+.file .stats { margin-left: auto; font-size: 12px; white-space: nowrap; }
+.badge { font-family: -apple-system, sans-serif; font-size: 11px;
+         font-weight: 600; padding: 1px 7px; border-radius: 999px;
+         border: 1px solid transparent; white-space: nowrap; }
+.b-added    { color: #1a7f37; background: #dafbe1; }
+.b-deleted  { color: #cf222e; background: #ffebe9; }
+.b-renamed, .b-copied { color: #8250df; background: #fbefff; }
+.b-modified, .b-mode, .b-mixed { color: #57606a; background: #eaeef2; }
+.b-untracked { color: #9a6700; background: #fff8c5; }
+.b-both     { color: #cf222e; background: #ffebe9; }
+.b-before   { color: #0969da; background: #ddf4ff; }
+.b-after    { color: #8250df; background: #fbefff; }
+.b-beforeafter { color: #9a6700; background: #fff8c5; }
+.hunkbar td { background: #ddf4ff; color: #57606a; padding: 2px 8px;
+              font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+table.diff { width: 100%; border-collapse: collapse; table-layout: fixed;
+             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+             font-size: 12.5px; tab-size: 4; }
+table.diff td { padding: 0 8px; vertical-align: top; white-space: pre-wrap;
+                word-break: break-all; line-height: 20px; }
+col.ln { width: 52px; } col.sign { width: 22px; }
+td.ln { text-align: right; color: #6e7781; background: #f6f8fa;
+        user-select: none; white-space: nowrap; padding: 0 6px; }
+td.ln + td.ln { border-right: 1px solid #eaeef2; }
+td.sign { text-align: center; user-select: none; color: #6e7781; padding: 0; }
+tr.add td, td.add { background: #e6ffec; }
+tr.add td.ln, td.ln.add { background: #ccffd8; }
+tr.del td, td.del { background: #ffebe9; }
+tr.del td.ln, td.ln.del { background: #ffd7d5; }
+td.pad { background: #f6f8fa; }
+.hl-add { background: #abf2bc; border-radius: 2px; }
+.hl-del { background: rgba(255, 129, 130, 0.4); border-radius: 2px; }
+.nonl { color: #cf222e; font-style: italic; }
+td.split { border-left: 1px solid #d0d7de; }
+tr.panehdr td { background: #f6f8fa; color: #57606a; font-family: -apple-system, sans-serif;
+                font-size: 12px; padding: 4px 8px; border-bottom: 1px solid #d0d7de; }
+.placeholder { color: #8c959f; font-style: italic; padding: 8px 12px; font-size: 12px; }
+.loading { opacity: .55; }
+kbd { font: 11px ui-monospace, monospace; border: 1px solid #d0d7de; border-bottom-width: 2px;
+      border-radius: 4px; padding: 0 4px; background: #f6f8fa; }
+.acwrap { position: relative; display: inline-block; }
+.ac { position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: 34em; max-width: 90vw;
+      max-height: 60vh; overflow: auto; background: #fff; border: 1px solid #d0d7de; border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(140, 149, 159, .2); padding: 4px 0; }
+.ac .it { display: flex; align-items: baseline; gap: 8px; padding: 3px 10px; cursor: pointer; }
+.ac .it.sel { background: #ddf4ff; }
+.ac .it .nm { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+              white-space: nowrap; color: #1f2328; }
+.ac .it .nm b { color: #0969da; }
+.ac .it .sub { color: #57606a; font-size: 12px; white-space: nowrap; overflow: hidden;
+               text-overflow: ellipsis; flex: 1; min-width: 0; }
+.ac .it .when { color: #8c959f; font-size: 11px; white-space: nowrap; }
+.ac .k { font-size: 10px; font-weight: 600; padding: 0 6px; border-radius: 999px; flex: none;
+         background: #eaeef2; color: #57606a; }
+.ac .k-branch, .ac .k-head { background: #ddf4ff; color: #0969da; }
+.ac .k-remote { background: #fbefff; color: #8250df; }
+.ac .k-tag { background: #fff8c5; color: #9a6700; }
+.ac .k-special { background: #dafbe1; color: #1a7f37; }
+.ac .more, .ac .none { color: #8c959f; font-size: 12px; padding: 3px 10px; font-style: italic; }
+.help { color: #8c959f; font-size: 12px; margin-left: auto; }
+</style>
+</head>
+<body>
+<header class="page" id="hdr">
+  <div class="row">
+    <h1>diffscope</h1>
+    <div class="field"><label for="repo">repo</label>
+      <input type="text" id="repo" class="mono" list="repo-dl" autocomplete="off" spellcheck="false"
+             placeholder="/path/to/repository"></div>
+    <button id="load">Open</button>
+    <span class="help"><kbd>j</kbd>/<kbd>k</kbd> next/prev file · <kbd>/</kbd> filter</span>
+  </div>
+  <div class="row">
+    <div class="field"><label for="before">before</label>
+      <span class="acwrap"><input type="text" id="before" class="mono" autocomplete="off" spellcheck="false"
+             placeholder="branch, tag, commit, rev…"><div class="ac" hidden></div></span></div>
+    <button id="swap" title="swap before and after">⇄</button>
+    <div class="field"><label for="after">after</label>
+      <span class="acwrap"><input type="text" id="after" class="mono" autocomplete="off" spellcheck="false"
+             placeholder="branch, tag, commit, rev…"><div class="ac" hidden></div></span></div>
+    <span class="seg" id="mode">
+      <button data-m="three-dot" title="changes on AFTER since its merge-base with BEFORE">three-dot</button>
+      <button data-m="two-dot" title="compare the two tips directly">two-dot</button>
+      <button data-m="three-way" title="side by side: how each side changed since the merge-base, where the tips differ">three-way</button>
+    </span>
+    <div class="field"><label for="ctx">context</label>
+      <select id="ctx"><option>3</option><option>10</option><option>25</option>
+        <option value="1000000">full</option></select></div>
+    <label class="check"><input type="checkbox" id="ws"> ignore whitespace</label>
+    <label class="check" id="untracked-wrap"><input type="checkbox" id="untracked" checked> untracked</label>
+    <button class="primary" id="go">Compare</button>
+    <div class="field"><label for="exclude">exclude</label>
+      <input type="text" id="exclude" class="mono" autocomplete="off" spellcheck="false"
+             placeholder="stage0 **/*.olean"
+             title="space-separated paths (relative to the repo root) or globs (** crosses directories) that git leaves out of the diff entirely; remembered per repository"></div>
+    <div class="field"><label for="filter">filter</label>
+      <input type="text" id="filter" class="mono" autocomplete="off" spellcheck="false"
+             placeholder="src/ *.py !test" title="space-separated; substring or glob (* ? **); prefix ! to exclude"></div>
+  </div>
+  <div class="meta" id="meta"></div>
+</header>
+<div class="layout" id="layout">
+  <aside id="tree"></aside>
+  <main id="files"></main>
+</div>
+<datalist id="repo-dl"></datalist>
+<script>const DEFAULTS = /*DEFAULTS*/null;</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const WORKTREE = "(working tree)", INDEX = "(index)";
+const BIG_FILE = 1500;            // rows; larger files start collapsed
+let state = { mode: "three-dot", data: null, seq: 0, repoInfo: null };
+// An exclude list from the URL / command line wins over the repo's remembered one,
+// once: after that, opening a repository loads that repository's own list.
+let pendingExclude = null;
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// ------------------------------------------------------------------ API
+async function api(route, params) {
+  const r = await fetch(`api/${route}?`   // relative: works under a proxy prefix
+                        + new URLSearchParams(params));
+  let d;
+  try { d = await r.json(); } catch { throw new Error(`HTTP ${r.status}`); }
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+
+// ------------------------------------------------------------------ header height
+function syncHeader() {
+  document.documentElement.style.setProperty("--hdr", $("hdr").offsetHeight + "px");
+}
+new ResizeObserver(syncHeader).observe($("hdr"));
+
+// ------------------------------------------------------------------ repo picker
+function fillRepoList(items) {
+  $("repo-dl").innerHTML = items.map(i => typeof i === "string"
+    ? `<option value="${esc(i)}" label="recent">`
+    : `<option value="${esc(i.path)}" label="${i.repo ? "git repo" : ""}">`).join("");
+}
+let completeTimer = null;
+$("repo").addEventListener("input", () => {
+  clearTimeout(completeTimer);
+  const v = $("repo").value;
+  completeTimer = setTimeout(async () => {
+    try {
+      if (!v) fillRepoList((await api("recent", {})).items);
+      else if (v.includes("/") || v.startsWith("~")) fillRepoList((await api("complete", { path: v })).items);
+    } catch { /* completion is best-effort */ }
+  }, 120);
+});
+$("repo").addEventListener("focus", async () => {
+  if (!$("repo-dl").options.length) {
+    try { fillRepoList((await api("recent", {})).items); } catch {}
+  }
+});
+
+async function openRepo(thenCompare) {
+  const repo = $("repo").value.trim();
+  setMeta('<span class="loading">opening repository…</span>');
+  try {
+    const info = await api("repo", { repo });
+    state.repoInfo = info;
+    $("repo").value = info.root;
+    if (pendingExclude !== null) { $("exclude").value = pendingExclude; pendingExclude = null; }
+    else $("exclude").value = info.exclude || "";
+    fillRepoList(info.recent);
+    $("untracked-wrap").style.display = info.bare ? "none" : "";
+    if (thenCompare) await compare(true);
+    else setMeta(`opened <b>${esc(info.root)}</b>` + (info.head.branch ? ` on <b>${esc(info.head.branch)}</b>` : ""));
+  } catch (e) { showError(e.message); }
+}
+
+// ------------------------------------------------------------------ revision pickers
+// A server-side search over all refs, so matching doesn't depend on the
+// browser's <datalist> heuristics and isn't capped at the newest N refs.
+function revPicker(input) {
+  const box = input.parentElement.querySelector(".ac");
+  let items = [], sel = -1, seq = 0, timer = null;
+  const close = () => { box.hidden = true; sel = -1; };
+  function mark(name, q) {
+    const i = q ? name.toLowerCase().indexOf(q.toLowerCase()) : -1;
+    return i < 0 ? esc(name) : esc(name.slice(0, i)) + "<b>" + esc(name.slice(i, i + q.length)) + "</b>" + esc(name.slice(i + q.length));
+  }
+  function render(q, total) {
+    if (!items.length) { box.innerHTML = `<div class="none">no matching revision</div>`; box.hidden = false; return; }
+    box.innerHTML = items.map((it, i) =>
+      `<div class="it${i === sel ? " sel" : ""}" data-i="${i}"><span class="k k-${it.kind}">${it.kind}</span>` +
+      `<span class="nm">${mark(it.name, q.trim())}</span><span class="sub">${esc(it.subject || "")}</span>` +
+      `<span class="when">${esc(it.when || "")}</span></div>`).join("") +
+      (total > items.length ? `<div class="more">${total - items.length} more — keep typing to narrow down</div>` : "");
+    box.hidden = false;
+  }
+  async function search(q) {
+    const repo = $("repo").value.trim();
+    if (!repo) return;
+    const my = ++seq;
+    let d;
+    try { d = await api("revs", { repo, q }); } catch { return; }
+    if (my !== seq || document.activeElement !== input) return;
+    items = d.items; sel = -1;
+    render(q, d.total);
+  }
+  function move(delta) {
+    if (box.hidden || !items.length) return;
+    sel = (sel + delta + items.length) % items.length;
+    box.querySelectorAll(".it").forEach((e, i) => e.classList.toggle("sel", i === sel));
+    box.querySelector(".it.sel")?.scrollIntoView({ block: "nearest" });
+  }
+  function pick(i) {
+    input.value = items[i].name;
+    close();
+    compare();
+  }
+  input.addEventListener("focus", () => { input.select(); search(""); });
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => search(input.value), 90);
+  });
+  input.addEventListener("blur", () => setTimeout(close, 150));
+  input.addEventListener("keydown", e => {
+    if (e.key === "ArrowDown") { e.preventDefault(); if (box.hidden) search(input.value); else move(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); move(-1); }
+    else if (e.key === "Escape") close();
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      if (!box.hidden && sel >= 0) pick(sel);
+      else { close(); compare(); }
+    }
+  });
+  box.addEventListener("mousedown", e => {
+    e.preventDefault();                      // keep focus; don't trigger blur→close first
+    const it = e.target.closest(".it");
+    if (it) pick(+it.dataset.i);
+  });
+}
+revPicker($("before"));
+revPicker($("after"));
+
+// ------------------------------------------------------------------ controls
+function setMode(m) {
+  state.mode = m;
+  document.querySelectorAll("#mode button").forEach(b => b.classList.toggle("on", b.dataset.m === m));
+  $("untracked-wrap").style.opacity = m === "three-way" ? .4 : 1;
+}
+document.querySelectorAll("#mode button").forEach(b =>
+  b.addEventListener("click", () => { setMode(b.dataset.m); compare(); }));
+$("swap").addEventListener("click", () => {
+  [$("before").value, $("after").value] = [$("after").value, $("before").value];
+  compare();
+});
+$("go").addEventListener("click", () => compare(true));   // also refreshes
+$("load").addEventListener("click", () => openRepo(true));
+$("repo").addEventListener("keydown", e => { if (e.key === "Enter") openRepo(true); });
+for (const id of ["exclude"])
+  $(id).addEventListener("keydown", e => { if (e.key === "Enter") compare(); });
+$("exclude").addEventListener("change", () => compare());
+for (const id of ["ctx", "ws", "untracked"]) $(id).addEventListener("change", () => compare());
+let filterTimer = null;
+$("filter").addEventListener("input", () => {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => { applyFilter(); saveUrl(); }, 100);
+});
+
+function params() {
+  return { repo: $("repo").value.trim(), before: $("before").value.trim(), after: $("after").value.trim(),
+           mode: state.mode, ctx: $("ctx").value, ws: $("ws").checked ? "1" : "0",
+           untracked: $("untracked").checked ? "1" : "0",
+           exclude: $("exclude").value.trim().split(/\s+/).filter(Boolean).join(" ") };
+}
+function saveUrl() {
+  const p = params();
+  const q = new URLSearchParams({ repo: p.repo, before: p.before, after: p.after, mode: p.mode });
+  if (p.ctx !== "3") q.set("ctx", p.ctx);
+  if (p.ws === "1") q.set("ws", "1");
+  if (p.untracked === "0") q.set("untracked", "0");
+  if (p.exclude) q.set("exclude", p.exclude);
+  if ($("filter").value) q.set("filter", $("filter").value);
+  history.replaceState(null, "", "?" + q);
+}
+
+// ------------------------------------------------------------------ compare
+function setMeta(html) { $("meta").innerHTML = html; }
+function showError(msg) {
+  setMeta("");
+  $("files").innerHTML = `<div class="banner err">${esc(msg)}</div>`;
+  $("tree").innerHTML = "";
+}
+function sideHtml(s) {
+  if (s.kind !== "rev") return `<b>${esc(s.label)}</b>`;
+  const named = s.label && s.label !== s.short && !s.sha.startsWith(s.label);
+  return (named ? `<b>${esc(s.label)}</b> ` : "") +
+    `<span class="sha" title="${esc(s.sha)}">${esc(s.short)}</span> <span class="subj">${esc(s.subject)}</span>`;
+}
+
+async function compare(force) {
+  const p = params();
+  if (!p.repo || !p.before || !p.after) return;
+  const key = JSON.stringify(p);
+  if (!force && key === state.lastKey && state.data) return;
+  state.lastKey = key;
+  saveUrl();
+  const seq = ++state.seq;
+  $("files").classList.add("loading");
+  setMeta('<span class="loading">computing diff…</span>');
+  let d;
+  try {
+    d = await api("diff", p);
+  } catch (e) {
+    if (seq === state.seq) { state.lastKey = null; $("files").classList.remove("loading"); showError(e.message); }
+    return;
+  }
+  if (seq !== state.seq) return;          // a newer request superseded this one
+  $("files").classList.remove("loading");
+  state.data = d;
+  document.title = `diffscope: ${d.before.label} → ${d.after.label}`;
+  renderAll();
+}
+
+// ------------------------------------------------------------------ rendering
+function hlText(text, spans, cls) {
+  text = text.replace(/\r$/, "");
+  if (!spans || !spans.length) return esc(text);
+  let out = "", pos = 0;
+  for (const [s, e] of spans) {
+    out += esc(text.slice(pos, s)) + `<span class="${cls}">${esc(text.slice(s, e))}</span>`;
+    pos = e;
+  }
+  return out + esc(text.slice(pos));
+}
+function displayPath(f) {
+  const op = f.old_path, np = f.new_path;
+  if ((f.status === "renamed" || f.status === "copied") && op && np && op !== np)
+    return `<span class="old">${esc(op)}</span> → ${esc(np)}`;
+  return esc(np || op || "?");
+}
+const filePath = f => f.new_path || f.old_path || "?";
+function rowCount(f) {
+  if (f.regions) return f.regions.reduce((n, r) => n + r.rows.length + 1, 0);
+  return (f.hunks || []).reduce((n, h) => n + h.lines.length + 1, 0);
+}
+
+function renderAll() {
+  const d = state.data;
+  let adds = 0, dels = 0;
+  d.files.forEach(f => { adds += f.adds; dels += f.dels; });
+  const parts = [`before ${sideHtml(d.before)}`, `after ${sideHtml(d.after)}`];
+  if (d.merge_base) parts.push(`merge-base <span class="sha" title="${esc(d.merge_base.sha)}">${esc(d.merge_base.short)}</span>`);
+  if (d.exclude) parts.push(`excluding ${d.exclude.split(" ").map(t => `<code class="x">${esc(t)}</code>`).join(" ")}`);
+  parts.push(`<span id="filecount">${d.files.length} files</span> <span class="adds">+${adds}</span> <span class="dels">−${dels}</span>`);
+  setMeta(parts.join(" &nbsp;·&nbsp; "));
+
+  const out = [];
+  for (const n of d.notes || []) out.push(`<div class="banner">${esc(n)}</div>`);
+  if (!d.files.length) out.push(`<div class="note">No differences.</div>`);
+  d.files.forEach((f, i) => {
+    const big = rowCount(f) > BIG_FILE;
+    const badge = f.untracked ? "untracked" : f.status;
+    let extra = "";
+    if (f.regions) extra = `<span class="badge b-mixed">${f.regions.length} region${f.regions.length === 1 ? "" : "s"}</span>`;
+    out.push(`<details class="file" id="f${i}" data-i="${i}"${big ? "" : " open"}>` +
+      `<summary><span class="badge b-${badge}">${badge}</span><span class="path">${displayPath(f)}</span>${extra}` +
+      `<span class="stats">${big ? `<span class="badge b-mode">large</span> ` : ""}<span class="adds">+${f.adds}</span> <span class="dels">−${f.dels}</span></span></summary>` +
+      `<div class="body" data-i="${i}" style="min-height:${Math.min(rowCount(f), 400) * 20}px"><div class="placeholder">…</div></div></details>`);
+  });
+  $("files").innerHTML = out.join("");
+  $("tree").innerHTML = treeHtml(d.files);
+  $("layout").classList.toggle("notree", d.files.length < 2);
+  observeBodies();
+  applyFilter();
+}
+
+// Bodies are rendered lazily as they approach the viewport.
+let io = null;
+function observeBodies() {
+  if (io) io.disconnect();
+  io = new IntersectionObserver(entries => {
+    for (const e of entries) if (e.isIntersecting) { renderBody(e.target); io.unobserve(e.target); }
+  }, { rootMargin: "1500px 0px" });
+  document.querySelectorAll("#files .body").forEach(b => io.observe(b));
+}
+function renderBody(el) {
+  if (el.dataset.done) return;
+  el.dataset.done = "1";
+  const f = state.data.files[+el.dataset.i];
+  el.style.minHeight = "";
+  el.innerHTML = f.regions ? threeWayBody(f) : twoWayBody(f);
+}
+
+function twoWayBody(f) {
+  if (f.binary) return `<div class="note">Binary file.</div>`;
+  if (!f.hunks.length) {
+    const why = f.status === "mode" ? `mode ${esc(f.old_mode)} → ${esc(f.new_mode)}`
+      : f.status === "renamed" ? `renamed (${f.similarity ?? 100}% similar), no content change`
+      : "no content change";
+    return `<div class="note">${why}</div>`;
+  }
+  const o = [`<table class="diff"><colgroup><col class="ln"><col class="ln"><col class="sign"><col></colgroup>`];
+  for (const h of f.hunks) {
+    o.push(`<tr class="hunkbar"><td colspan="4">@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@ ${esc(h.section)}</td></tr>`);
+    for (const l of h.lines) {
+      const cls = l.kind === "add" ? "add" : l.kind === "del" ? "del" : "";
+      const sign = l.kind === "add" ? "+" : l.kind === "del" ? "−" : "";
+      o.push(`<tr class="${cls}"><td class="ln">${l.old_lineno ?? ""}</td><td class="ln">${l.new_lineno ?? ""}</td>` +
+        `<td class="sign">${sign}</td><td>${hlText(l.text, l.hl, "hl-" + l.kind)}` +
+        `${l.no_newline ? ' <span class="nonl">⏎̸ no newline at end of file</span>' : ""}</td></tr>`);
+    }
+  }
+  o.push("</table>");
+  return o.join("");
+}
+
+const WHO = { both: "both changed", before: "before only", after: "after only",
+              "before+after": "both changed (separately)", none: "unchanged" };
+function threeWayBody(f) {
+  if (f.binary) return `<div class="note">Binary file.</div>`;
+  if (!f.regions.length) return `<div class="note">No line differences (e.g. a rename or mode change).</div>`;
+  const d = state.data;
+  const o = [`<table class="diff"><colgroup><col class="ln"><col class="ln"><col class="sign"><col>` +
+             `<col class="ln"><col class="ln"><col class="sign"><col></colgroup>`,
+             `<tr class="panehdr"><td colspan="4">merge-base → <b>before</b> ${esc(d.before.label)}</td>` +
+             `<td colspan="4" class="split">merge-base → <b>after</b> ${esc(d.after.label)}</td></tr>`];
+  for (const r of f.regions) {
+    const span = r.m2 >= r.m1 ? `base lines ${r.m1}–${r.m2}` : r.m2 ? `insertion after base line ${r.m2}` : "insertion at start";
+    const cls = r.changed.replace("+", "");
+    o.push(`<tr class="hunkbar"><td colspan="8">${span} &nbsp;<span class="badge b-${cls}">${WHO[r.changed]}</span></td></tr>`);
+    for (const row of r.rows) {
+      o.push("<tr>" + row.map((c, i) => cell(c, i === 1)).join("") + "</tr>");
+    }
+  }
+  o.push("</table>");
+  return o.join("");
+}
+function cell(c, right) {
+  const split = right ? " split" : "";
+  if (c.k === "pad") return `<td class="ln pad${split}"></td><td class="ln pad"></td><td class="pad"></td><td class="pad"></td>`;
+  const k = c.k === "ctx" ? "" : c.k;
+  const sign = c.k === "add" ? "+" : c.k === "del" ? "−" : "";
+  return `<td class="ln ${k}${split}">${c.m ?? ""}</td><td class="ln ${k}">${c.x ?? ""}</td>` +
+         `<td class="sign ${k}">${sign}</td><td class="${k}">${hlText(c.t, c.hl, "hl-" + c.k)}</td>`;
+}
+
+// ------------------------------------------------------------------ file tree
+function treeHtml(files) {
+  const root = { dirs: new Map(), files: [] };
+  files.forEach((f, i) => {
+    const parts = filePath(f).split("/");
+    let node = root;
+    for (const p of parts.slice(0, -1)) {
+      if (!node.dirs.has(p)) node.dirs.set(p, { dirs: new Map(), files: [] });
+      node = node.dirs.get(p);
+    }
+    node.files.push({ name: parts[parts.length - 1], f, i });
+  });
+  const ST = { added: "A", deleted: "D", renamed: "R", copied: "C", modified: "M", mode: "T" };
+  function render(node, prefix) {
+    const o = ["<ul>"];
+    for (let [name, sub] of [...node.dirs].sort((a, b) => a[0].localeCompare(b[0]))) {
+      while (sub.files.length === 0 && sub.dirs.size === 1) {    // compress a/b/c chains
+        const [n2, s2] = [...sub.dirs][0];
+        name += "/" + n2; sub = s2;
+      }
+      const full = prefix + name;
+      o.push(`<li class="dir"><div class="tdir" title="${esc(full)}/"><span class="dn">${esc(name)}/</span>` +
+        `<button class="texcl" data-path="${esc(full)}" title="exclude ${esc(full)}/ from the diff">exclude</button></div>` +
+        `${render(sub, full + "/")}</li>`);
+    }
+    for (const { name, f, i } of node.files.sort((a, b) => a.name.localeCompare(b.name))) {
+      const st = f.untracked ? "?" : ST[f.status] || "M";
+      o.push(`<li class="leaf"><div class="tfile" data-i="${i}" title="${esc(filePath(f))}">` +
+        `<span class="st st-${f.status}">${st}</span><span class="nm">${esc(name)}</span>` +
+        `<span class="ct"><span class="adds">+${f.adds}</span> <span class="dels">−${f.dels}</span></span></div></li>`);
+    }
+    o.push("</ul>");
+    return o.join("");
+  }
+  return render(root, "");
+}
+$("tree").addEventListener("click", e => {
+  const ex = e.target.closest(".texcl");
+  if (ex) {
+    const terms = $("exclude").value.split(/\s+/).filter(Boolean);
+    if (!terms.includes(ex.dataset.path)) terms.push(ex.dataset.path);
+    $("exclude").value = terms.join(" ");
+    compare();
+    return;
+  }
+  const dir = e.target.closest(".tdir");
+  if (dir) { dir.classList.toggle("closed"); return; }
+  const t = e.target.closest(".tfile");
+  if (t) jumpTo(+t.dataset.i);
+});
+function jumpTo(i) {
+  const card = $("f" + i);
+  if (!card) return;
+  card.open = true;
+  // Render everything above the target first so its position doesn't shift.
+  document.querySelectorAll("#files .body").forEach(b => { if (+b.dataset.i <= i) renderBody(b); });
+  card.scrollIntoView({ block: "start" });
+  markCurrent(i);
+}
+function markCurrent(i) {
+  document.querySelectorAll(".tfile.current").forEach(t => t.classList.remove("current"));
+  const t = document.querySelector(`.tfile[data-i="${i}"]`);
+  if (t) { t.classList.add("current"); t.scrollIntoView({ block: "nearest" }); }
+}
+
+// ------------------------------------------------------------------ path filter
+function globToRe(g) {
+  let re = "";
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === "*" && g[i + 1] === "*") { re += ".*"; i++; if (g[i + 1] === "/") i++; }
+    else if (c === "*") re += "[^/]*";
+    else if (c === "?") re += "[^/]";
+    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp("(^|/)" + re + "$");
+}
+function makeMatcher(spec) {
+  const inc = [], exc = [];
+  for (let t of spec.trim().split(/\s+/).filter(Boolean)) {
+    const neg = t.startsWith("!");
+    if (neg) t = t.slice(1);
+    if (!t) continue;
+    const test = /[*?]/.test(t) ? (re => p => re.test(p))(globToRe(t)) : p => p.includes(t);
+    (neg ? exc : inc).push(test);
+  }
+  return p => (!inc.length || inc.some(t => t(p))) && !exc.some(t => t(p));
+}
+function applyFilter() {
+  const d = state.data;
+  if (!d) return;
+  const m = makeMatcher($("filter").value);
+  let shown = 0;
+  d.files.forEach((f, i) => {
+    const ok = m(f.new_path || "") || m(f.old_path || "");
+    shown += ok;
+    const card = $("f" + i);
+    if (card) card.style.display = ok ? "" : "none";
+    const t = document.querySelector(`.tfile[data-i="${i}"]`);
+    if (t) t.parentElement.style.display = ok ? "" : "none";
+  });
+  // Hide directories whose files are all filtered out.
+  [...document.querySelectorAll("#tree li.dir")].reverse().forEach(li =>
+    li.style.display = [...li.querySelectorAll(":scope > ul > li")].some(c => c.style.display !== "none") ? "" : "none");
+  const fc = $("filecount");
+  if (fc) fc.textContent = shown === d.files.length ? `${d.files.length} files` : `${shown} of ${d.files.length} files`;
+}
+
+// ------------------------------------------------------------------ keyboard
+function visibleCards() { return [...document.querySelectorAll("#files details.file")].filter(c => c.style.display !== "none"); }
+document.addEventListener("keydown", e => {
+  if (e.target.matches("input, select, textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "/") { e.preventDefault(); $("filter").focus(); $("filter").select(); return; }
+  if (e.key !== "j" && e.key !== "k") return;
+  const cards = visibleCards();
+  if (!cards.length) return;
+  // The current card is the last one whose top has reached the header.
+  const top = $("hdr").offsetHeight + 12;
+  let cur = -1;
+  cards.forEach((c, n) => { if (c.getBoundingClientRect().top <= top) cur = n; });
+  const atTop = cur >= 0 && cards[cur].getBoundingClientRect().top > top - 24;
+  const n = e.key === "j" ? cur + 1 : (atTop ? cur - 1 : cur);
+  const target = cards[Math.max(0, Math.min(n, cards.length - 1))];
+  if (target) jumpTo(+target.dataset.i);
+});
+
+// ------------------------------------------------------------------ boot
+(function boot() {
+  const q = new URLSearchParams(location.search);
+  const D = DEFAULTS || {};
+  $("repo").value = q.get("repo") ?? D.repo ?? "";
+  $("before").value = q.get("before") ?? D.before ?? "HEAD";
+  $("after").value = q.get("after") ?? D.after ?? WORKTREE;
+  $("ctx").value = q.get("ctx") ?? "3";
+  if (!$("ctx").value) $("ctx").value = "3";
+  $("ws").checked = q.get("ws") === "1";
+  $("untracked").checked = q.get("untracked") !== "0";
+  $("filter").value = q.get("filter") ?? "";
+  pendingExclude = q.has("exclude") ? q.get("exclude") : (D.exclude ?? null);
+  if (pendingExclude !== null) $("exclude").value = pendingExclude;
+  setMode(q.get("mode") ?? D.mode ?? "three-dot");
+  syncHeader();
+  if ($("repo").value) openRepo(true);
+  else { setMeta("Pick a repository to start."); $("repo").focus(); }
+})();
+</script>
+</body></html>

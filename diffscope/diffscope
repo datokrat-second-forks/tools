@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""diffscope - inspect the diff between two revisions of a Git repo in your browser.
+
+diffscope serves a single-page app on a local HTTP server. In the page you pick
+the repository and the "before" / "after" sides (branches, tags, commits, any
+rev, or the index / working tree) and browse the result: a file tree with
++/- counts, a path filter, an ignore-whitespace toggle, and GitHub-style
+highlighting of the changed part of each line.
+
+Comparison modes:
+    three-dot   changes on AFTER since its merge-base with BEFORE (like a PR)
+    two-dot     the two tips compared directly
+    three-way   side by side: how BEFORE (left) and AFTER (right) each changed
+                relative to their merge-base, limited to the places where the
+                two tips actually differ
+
+It reuses diffkit's git-diff parser (`_diffcommon.py`) and floodgate's look.
+Self-contained Python 3.11+, no third-party packages.
+
+    diffscope                          # this repo, HEAD vs working tree
+    diffscope main feature             # open with a pair preselected
+    diffscope -C ~/src/lean4 --three-way master my-branch
+
+See README.md for details.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+PROG = "diffscope"
+PIPE = subprocess.PIPE
+WORKTREE = "(working tree)"
+INDEX = "(index)"
+MODES = ("three-dot", "two-dot", "three-way")
+MAX_UNTRACKED = 500          # untracked files diffed when AFTER is the working tree
+MAX_INTRALINE = 2000         # don't word-diff lines longer than this
+MAX_RECENT = 15
+
+
+def _find_diffkit():
+    """Locate diffkit's _diffcommon.py: sibling dir first, then via $PATH."""
+    here = Path(os.path.realpath(__file__)).parent
+    cands = [here.parent / "diffkit"]
+    sd = shutil.which("structured-diff")
+    if sd:
+        cands.append(Path(os.path.realpath(sd)).parent)
+    for c in cands:
+        if (c / "_diffcommon.py").is_file():
+            return c
+    sys.exit(f"{PROG}: can't find diffkit's _diffcommon.py (expected next to this "
+             "tool in ../diffkit, or alongside `structured-diff` on PATH)")
+
+
+sys.path.insert(0, str(_find_diffkit()))
+import _diffcommon as dc  # noqa: E402
+
+
+class GitError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# git plumbing
+# --------------------------------------------------------------------------- #
+def git(repo, *args, ok=(0,), cwd=None, inp=None):
+    """Run git in `repo`, return stdout (text). Raise GitError on failure."""
+    cmd = ["git", "-C", str(repo), "-c", "core.quotepath=false", *args]
+    try:
+        res = subprocess.run(cmd, input=inp, stdout=PIPE, stderr=PIPE, cwd=cwd,
+                             encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        raise GitError("`git` not found on PATH")
+    if res.returncode not in ok:
+        raise GitError(f"git {' '.join(args[:3])}… failed:\n{res.stderr.strip()}")
+    return res.stdout
+
+
+# Options that make `git diff` output parseable regardless of user config.
+DIFF_BASE = ["diff", "--no-color", "--no-ext-diff", "--no-relative",
+             "--src-prefix=a/", "--dst-prefix=b/"]
+
+
+def open_repo(path):
+    """Resolve a user-typed path to (root, bare). Raise GitError if not a repo."""
+    p = Path(os.path.expanduser(str(path).strip() or ".")).resolve()
+    if not p.is_dir():
+        raise GitError(f"not a directory: {p}")
+    try:
+        bare = git(p, "rev-parse", "--is-bare-repository").strip() == "true"
+    except GitError:
+        raise GitError(f"not a git repository: {p}")
+    if bare:
+        return str(Path(git(p, "rev-parse", "--absolute-git-dir").strip())), True
+    return git(p, "rev-parse", "--show-toplevel").strip(), False
+
+
+def resolve_side(repo, spec, bare=False):
+    """Turn a user-typed side into ("rev", sha) | ("index", None) | ("worktree", None)."""
+    spec = (spec or "").strip()
+    if spec == WORKTREE or spec == INDEX:
+        if bare:
+            raise GitError(f"{spec} isn't available in a bare repository")
+        return ("worktree" if spec == WORKTREE else "index", None)
+    if not spec:
+        raise GitError("empty revision")
+    if spec.startswith("-"):
+        raise GitError(f"invalid revision: {spec}")
+    out = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options",
+              spec + "^{commit}", ok=(0, 1)).strip()
+    if not out:
+        raise GitError(f"unknown revision: {spec}")
+    return ("rev", out)
+
+
+def head_sha(repo):
+    out = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", ok=(0, 1)).strip()
+    return out or None
+
+
+def merge_base(repo, a, b):
+    out = git(repo, "merge-base", a, b, ok=(0, 1)).strip()
+    if not out:
+        raise GitError("the two sides have no common ancestor")
+    return out
+
+
+def commit_info(repo, sha):
+    out = git(repo, "log", "-1", "--format=%H%x00%h%x00%s%x00%an%x00%cr", sha)
+    full, short, subject, author, when = (out.rstrip("\n").split("\0") + [""] * 5)[:5]
+    return {"sha": full, "short": short, "subject": subject, "author": author, "when": when}
+
+
+def side_info(repo, side, label):
+    kind, sha = side
+    info = {"label": label, "kind": kind}
+    if kind == "rev":
+        info.update(commit_info(repo, sha))
+    return info
+
+
+def repo_info(repo, bare):
+    """What the page needs when a repository is opened."""
+    head = head_sha(repo)
+    branch = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).strip()
+    return {"root": repo, "bare": bare, "head": {"branch": branch or None, "sha": head}}
+
+
+REF_KINDS = (("refs/heads/", "branch"), ("refs/remotes/", "remote"), ("refs/tags/", "tag"))
+
+
+def list_refs(repo):
+    """Every branch, remote branch and tag, newest first, as dicts."""
+    out = git(repo, "for-each-ref", "--sort=-creatordate",
+              "--format=%(refname)%00%(refname:short)%00%(objectname:short)"
+              "%00%(creatordate:relative)%00%(contents:subject)",
+              "refs/heads", "refs/remotes", "refs/tags")
+    res = []
+    for ln in out.splitlines():
+        full, name, sha, when, subj = (ln.split("\0") + [""] * 5)[:5]
+        if full.startswith("refs/remotes/") and full.endswith("/HEAD"):
+            continue                    # origin/HEAD is just an alias (shows as "origin")
+        kind = next((k for p, k in REF_KINDS if full.startswith(p)), "ref")
+        res.append({"name": name, "kind": kind, "sha": sha, "when": when, "subject": subj})
+    order = {"branch": 0, "remote": 1, "tag": 2, "ref": 3}
+    res.sort(key=lambda r: order[r["kind"]])    # stable: keeps newest-first per kind
+    return res
+
+
+def recent_commits(repo, n=300):
+    out = git(repo, "log", "-n", str(n), "--date-order", "--branches", "--tags", "--remotes",
+              "HEAD", "--format=%h%x00%cr%x00%s%x00%an", ok=(0, 128))
+    res = []
+    for ln in out.splitlines():
+        sha, when, subj, author = (ln.split("\0") + [""] * 4)[:4]
+        res.append({"name": sha, "kind": "commit", "sha": sha, "when": when,
+                    "subject": f"{subj} — {author}"})
+    return res
+
+
+def _match_rank(name, subject, q, tokens):
+    """Lower is better; None = no match. Case-insensitive."""
+    if not tokens:
+        return 0
+    n = name.lower()
+    if n == q:
+        return 0
+    if n.startswith(q):
+        return 1
+    if any(seg.startswith(q) for seg in re.split(r"[/_.-]", n)):
+        return 2
+    if all(t in n for t in tokens):
+        return 3
+    hay = n + " " + subject.lower()
+    if all(t in hay for t in tokens):
+        return 4
+    return None
+
+
+def search_revs(repo, bare, query, limit=50):
+    """Revision suggestions for the before/after pickers, best first.
+
+    Searches *all* refs (no cap) and recent commits; if the query itself is a
+    valid revision expression (HEAD~3, a SHA, origin/x^), that comes first."""
+    q = " ".join(query.lower().split())
+    tokens = q.split()
+    cands = []
+    if not bare:
+        cands += [{"name": WORKTREE, "kind": "special", "subject": "uncommitted changes on disk"},
+                  {"name": INDEX, "kind": "special", "subject": "staged changes"}]
+    head = head_sha(repo)
+    if head:
+        branch = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).strip()
+        cands.append({"name": "HEAD", "kind": "head",
+                      "subject": f"→ {branch}" if branch else "(detached)"})
+    cands += list_refs(repo)
+    if head:
+        cands += recent_commits(repo)
+    scored = []
+    for i, c in enumerate(cands):
+        r = _match_rank(c["name"], c.get("subject", ""), q, tokens)
+        if r is not None:
+            scored.append((r, i, c))
+    scored.sort(key=lambda t: t[:2])
+    items = [c for _r, _i, c in scored]
+    raw = query.strip()
+    if raw and not raw.startswith("-") and not any(c["name"] == raw for c in items[:1]):
+        sha = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options",
+                  raw + "^{commit}", ok=(0, 1, 128)).strip()
+        if sha:
+            info = commit_info(repo, sha)
+            items.insert(0, {"name": raw, "kind": "rev", "sha": info["short"],
+                             "when": info["when"], "subject": info["subject"]})
+    return {"items": items[:limit], "total": len(items)}
+
+
+# --------------------------------------------------------------------------- #
+# Intra-line highlighting
+# --------------------------------------------------------------------------- #
+TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]")
+
+
+def _merge(spans):
+    out = []
+    for s, e in spans:
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        elif e > s:
+            out.append([s, e])
+    return out
+
+
+def intraline(old, new):
+    """Changed character spans in (old, new), or (None, None) when the lines are
+    too different (or too long) for a word diff to be helpful."""
+    if len(old) > MAX_INTRALINE or len(new) > MAX_INTRALINE:
+        return None, None
+    a, b = TOKEN_RE.findall(old), TOKEN_RE.findall(new)
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if sm.ratio() < 0.4:
+        return None, None
+    apos = [0]
+    for t in a:
+        apos.append(apos[-1] + len(t))
+    bpos = [0]
+    for t in b:
+        bpos.append(bpos[-1] + len(t))
+    sa, sb = [], []
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            continue
+        sa.append([apos[i1], apos[i2]])
+        sb.append([bpos[j1], bpos[j2]])
+    return _merge(sa), _merge(sb)
+
+
+def pair_highlights(dels, adds):
+    """Pair the i-th deleted line with the i-th added line of a change block and
+    return their spans: ({del_idx: spans}, {add_idx: spans})."""
+    hd, ha = {}, {}
+    for i in range(min(len(dels), len(adds))):
+        sa, sb = intraline(dels[i], adds[i])
+        if sa is not None:
+            hd[i], ha[i] = sa, sb
+    return hd, ha
+
+
+def annotate_hunk(hunk):
+    """Attach `hl` spans to the del/add lines of a parsed diffkit hunk."""
+    lines = hunk["lines"]
+    i, n = 0, len(lines)
+    while i < n:
+        if lines[i]["kind"] != "del":
+            i += 1
+            continue
+        j = i
+        while j < n and lines[j]["kind"] == "del":
+            j += 1
+        k = j
+        while k < n and lines[k]["kind"] == "add":
+            k += 1
+        hd, ha = pair_highlights([l["text"] for l in lines[i:j]],
+                                 [l["text"] for l in lines[j:k]])
+        for idx, sp in hd.items():
+            lines[i + idx]["hl"] = sp
+        for idx, sp in ha.items():
+            lines[j + idx]["hl"] = sp
+        i = k
+
+
+def file_stats(f):
+    adds = dels = 0
+    for h in f["hunks"]:
+        for ln in h["lines"]:
+            adds += ln["kind"] == "add"
+            dels += ln["kind"] == "del"
+    f["adds"], f["dels"] = adds, dels
+
+
+# --------------------------------------------------------------------------- #
+# Two-way diff (two-dot / three-dot)
+# --------------------------------------------------------------------------- #
+def exclude_pathspecs(spec):
+    """Turn the UI's space-separated exclude list into git pathspecs.
+
+    A plain term ("stage0", "tests/lean/run/") is a path relative to the repo
+    root; a term with glob characters uses git's glob magic, where `**`
+    crosses directories ("**/stage0", "*.olean"). Terms already starting with
+    ":" are passed through as git pathspecs verbatim."""
+    out = []
+    for t in (spec or "").split():
+        if t.startswith(":"):
+            out.append(t)
+            continue
+        t = t.rstrip("/") or t
+        if any(c in t for c in "*?["):
+            # Unlike plain paths, glob pathspecs don't match a directory's
+            # contents, so add "/**" to cover e.g. "**/stage0".
+            out += [f":(exclude,glob){t}", f":(exclude,glob){t}/**"]
+        else:
+            out.append(f":(exclude){t}")
+    return out
+
+
+def two_way_args(repo, before, after, mode):
+    """Return (git diff args, merge_base sha or None, before side used, notes)."""
+    notes = []
+    mb = None
+    if mode == "three-dot" and before[0] == "rev":
+        other = after[1] if after[0] == "rev" else head_sha(repo)
+        if other is None:
+            raise GitError("HEAD has no commits; can't compute a merge-base")
+        mb = merge_base(repo, before[1], other)
+        if mb != before[1]:
+            before = ("rev", mb)
+        else:
+            mb = None                    # before is an ancestor: same as two-dot
+    elif mode == "three-dot":
+        notes.append("three-dot needs a commit on the before side; compared directly.")
+    b, a = before, after
+    kinds = (b[0], a[0])
+    table = {
+        ("rev", "rev"): [b[1], a[1]],
+        ("rev", "index"): ["--cached", b[1]],
+        ("rev", "worktree"): [b[1]],
+        ("index", "worktree"): [],
+        ("index", "rev"): ["-R", "--cached", a[1]],
+        ("worktree", "rev"): ["-R", a[1]],
+        ("worktree", "index"): ["-R"],
+    }
+    if kinds[0] == kinds[1] and kinds[0] != "rev":
+        return None, mb, before, notes
+    return table[kinds], mb, before, notes
+
+
+def untracked_files(repo, ctx, ws, reverse, pathspecs=()):
+    """Diff every untracked (not ignored, not excluded) file against /dev/null."""
+    paths = [p for p in git(repo, "ls-files", "-z", "--others", "--exclude-standard",
+                            "--", *pathspecs).split("\0") if p]
+    notes = []
+    if len(paths) > MAX_UNTRACKED:
+        notes.append(f"{len(paths)} untracked files; showing the first {MAX_UNTRACKED}.")
+        paths = paths[:MAX_UNTRACKED]
+    files = []
+    for p in paths:
+        pair = [p, "/dev/null"] if reverse else ["/dev/null", p]
+        out = git(repo, *DIFF_BASE, "--no-index", f"-U{ctx}", *(["-w"] if ws else []),
+                  "--", *pair, ok=(0, 1), cwd=repo)
+        for f in dc.parse_git_diff(out):
+            f["untracked"] = True
+            files.append(f)
+    return files, notes
+
+
+def two_way(repo, bare, before_spec, after_spec, mode, ctx, ws, untracked, exclude=""):
+    ps = exclude_pathspecs(exclude)
+    before = resolve_side(repo, before_spec, bare)
+    after = resolve_side(repo, after_spec, bare)
+    args, mb, used_before, notes = two_way_args(repo, before, after, mode)
+    files = []
+    if args is not None:
+        out = git(repo, *DIFF_BASE, f"-U{ctx}", "-M", *(["-w"] if ws else []), *args, "--", *ps)
+        files = dc.parse_git_diff(out)
+        wt_side = "after" if after[0] == "worktree" else "before" if before[0] == "worktree" else None
+        if untracked and wt_side and not (before[0] == after[0]):
+            more, n2 = untracked_files(repo, ctx, ws, wt_side == "before", ps)
+            files += more
+            notes += n2
+    for f in files:
+        for h in f["hunks"]:
+            annotate_hunk(h)
+        file_stats(f)
+    return {
+        "mode": mode,
+        "before": side_info(repo, before, before_spec.strip()),
+        "after": side_info(repo, after, after_spec.strip()),
+        "merge_base": commit_info(repo, mb) if mb else None,
+        "notes": notes,
+        "files": files,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Three-way view
+# --------------------------------------------------------------------------- #
+def hunk_block(h):
+    """A -U0 hunk as a 0-based block (m0, ml, x0, xl) of the old (m) and new (x) side."""
+    def start(s, c):
+        return s if c == 0 else s - 1
+    return (start(h["old_start"], h["old_count"]), h["old_count"],
+            start(h["new_start"], h["new_count"]), h["new_count"])
+
+
+def m_of_x(x, blocks, at_end):
+    """Map a position on the new side of `blocks` to the old side. Inside a block,
+    snap to the block's start (or end, when `at_end`)."""
+    delta = 0
+    for m0, ml, x0, xl in blocks:
+        if x0 + xl <= x:
+            delta += xl - ml
+        elif x0 < x:
+            return m0 + ml if at_end else m0
+        else:
+            break
+    return x - delta
+
+
+def _touches(b, m1, m2):
+    return b[0] <= m2 and b[0] + b[1] >= m1
+
+
+def _inside(b, m1, m2):
+    return m1 <= b[0] and b[0] + b[1] <= m2
+
+
+def three_way_regions(hunks_ab, blocks_a, blocks_b, n_base, ctx):
+    """Base-line intervals [m1, m2] to show: each tip-to-tip difference mapped to
+    the merge-base, widened to whole change blocks of either side, merged, then
+    padded with up to `ctx` lines that neither side touched."""
+    regions = []
+    for a0, al, b0, bl in hunks_ab:
+        ms = [m_of_x(a0, blocks_a, False), m_of_x(a0 + al, blocks_a, True),
+              m_of_x(b0, blocks_b, False), m_of_x(b0 + bl, blocks_b, True)]
+        regions.append([min(ms), max(ms)])
+    allb = blocks_a + blocks_b
+    changed = True
+    while changed:
+        changed = False
+        for r in regions:
+            for b in allb:
+                if _touches(b, r[0], r[1]) and (b[0] < r[0] or b[0] + b[1] > r[1]):
+                    r[0], r[1] = min(r[0], b[0]), max(r[1], b[0] + b[1])
+                    changed = True
+        regions.sort()
+        merged = []
+        for r in regions:
+            if merged and r[0] <= merged[-1][1]:
+                if r[1] > merged[-1][1]:
+                    merged[-1][1] = r[1]
+                changed = True
+            else:
+                merged.append(r)
+        regions = merged
+
+    deleted = set()
+    inserts = set()
+    for m0, ml, _x0, xl in allb:
+        deleted.update(range(m0, m0 + ml))
+        if ml == 0:
+            inserts.add(m0)
+    for r in regions:
+        k = 0
+        while k < ctx and r[0] > 0 and (r[0] - 1) not in deleted and (r[0] - 1) not in inserts:
+            r[0] -= 1
+            k += 1
+        k = 0
+        while k < ctx and r[1] < n_base and r[1] not in deleted and (r[1] + 1) not in inserts:
+            r[1] += 1
+            k += 1
+    out = []
+    for r in sorted(regions):
+        if out and r[0] <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], r[1])
+        else:
+            out.append(r)
+    return out
+
+
+def _side_rows(m1, m2, blocks, base, side):
+    """Per-side layout of a region: deleted base lines, insertions keyed by the
+    base line they precede, the side's first line number, and highlight spans."""
+    in_region = [b for b in blocks if _inside(b, m1, m2)]
+    before = [b for b in blocks if b[0] < m1]   # regions never cut a block
+    x = m1 + sum(xl - ml for _m0, ml, _x0, xl in before)
+    dels, ins, hl_del, hl_add = set(), {}, {}, {}
+    for m0, ml, x0, xl in in_region:
+        dels.update(range(m0, m0 + ml))
+        ins.setdefault(m0 + ml, []).extend(range(x0, x0 + xl))
+        hd, ha = pair_highlights(base[m0:m0 + ml], side[x0:x0 + xl])
+        for i, sp in hd.items():
+            hl_del[m0 + i] = sp
+        for i, sp in ha.items():
+            hl_add[x0 + i] = sp
+    return {"x": x, "dels": dels, "ins": ins, "hl_del": hl_del, "hl_add": hl_add}
+
+
+def _cell(kind, text, mno=None, xno=None, hl=None):
+    c = {"k": kind, "t": text}
+    if mno is not None:
+        c["m"] = mno
+    if xno is not None:
+        c["x"] = xno
+    if hl:
+        c["hl"] = hl
+    return c
+
+
+def render_region(m1, m2, base, a, b, blocks_a, blocks_b):
+    sa = _side_rows(m1, m2, blocks_a, base, a)
+    sb = _side_rows(m1, m2, blocks_b, base, b)
+    rows = []
+    for k in range(m1, m2 + 1):
+        la, lb = sa["ins"].get(k, []), sb["ins"].get(k, [])
+        for i in range(max(len(la), len(lb))):
+            row = []
+            for lst, s, side in ((la, sa, a), (lb, sb, b)):
+                if i < len(lst):
+                    xi = lst[i]
+                    row.append(_cell("add", side[xi], xno=xi + 1, hl=s["hl_add"].get(xi)))
+                    s["x"] += 1
+                else:
+                    row.append(_cell("pad", ""))
+            rows.append(row)
+        if k < m2:
+            row = []
+            for s in (sa, sb):
+                if k in s["dels"]:
+                    row.append(_cell("del", base[k], mno=k + 1, hl=s["hl_del"].get(k)))
+                else:
+                    s["x"] += 1
+                    row.append(_cell("ctx", base[k], mno=k + 1, xno=s["x"]))
+            rows.append(row)
+    ra = [x for x in blocks_a if _inside(x, m1, m2)]
+    rb = [x for x in blocks_b if _inside(x, m1, m2)]
+    both = any(_touches(p, q[0], q[0] + q[1]) for p in ra for q in rb)
+    who = "both" if both else ("before+after" if ra and rb else "before" if ra else
+                               "after" if rb else "none")
+    return {"m1": m1 + 1, "m2": m2, "changed": who, "rows": rows}
+
+
+def _name_map(repo, frm, to, ps=()):
+    """{path in `to`: path in `frm` or None} for every path that differs."""
+    out = git(repo, "diff", "--no-ext-diff", "--name-status", "-z", "-M", frm, to, "--", *ps)
+    parts = out.split("\0")
+    res, deleted, i = {}, set(), 0
+    while i < len(parts) and parts[i]:
+        st = parts[i]
+        if st[0] in "RC":
+            res[parts[i + 2]] = parts[i + 1] if st[0] == "R" else None
+            i += 3
+        else:
+            p = parts[i + 1]
+            if st[0] == "A":
+                res[p] = None
+            elif st[0] == "D":
+                deleted.add(p)
+            else:
+                res[p] = p
+            i += 2
+    return res, deleted
+
+
+def _blocks_by_path(files):
+    return {f["new_path"]: [hunk_block(h) for h in f["hunks"]]
+            for f in files if f["new_path"]}
+
+
+def _read_blobs(repo, specs):
+    """Contents (as line lists) of `rev:path` specs, via one `git cat-file --batch`."""
+    specs = list(dict.fromkeys(s for s in specs if s))
+    if not specs:
+        return {}
+    proc = subprocess.run(["git", "-C", repo, "cat-file", "--batch"],
+                          input="\n".join(specs).encode() + b"\n", stdout=PIPE, stderr=PIPE)
+    if proc.returncode != 0:
+        raise GitError("git cat-file failed:\n" + proc.stderr.decode(errors="replace"))
+    data, pos, res = proc.stdout, 0, {}
+    for s in specs:
+        nl = data.index(b"\n", pos)
+        header = data[pos:nl].decode(errors="replace").split(" ")
+        pos = nl + 1
+        if header[-1] == "missing" or len(header) < 3:
+            res[s] = []
+            continue
+        size = int(header[2])
+        text = data[pos:pos + size].decode("utf-8", errors="replace")
+        pos += size + 1
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        res[s] = lines
+    return res
+
+
+def _blob_blocks(repo, ws, old_spec, new_spec):
+    out = git(repo, *DIFF_BASE, "-U0", *(["-w"] if ws else []), old_spec, new_spec)
+    files = dc.parse_git_diff(out)
+    return [hunk_block(h) for h in files[0]["hunks"]] if files else []
+
+
+def three_way(repo, bare, a_spec, b_spec, ctx, ws, exclude=""):
+    A, B = resolve_side(repo, a_spec, bare), resolve_side(repo, b_spec, bare)
+    if A[0] != "rev" or B[0] != "rev":
+        raise GitError("three-way mode compares two commits; pick a revision on both sides")
+    M = merge_base(repo, A[1], B[1])
+    wsf = ["-w"] if ws else []
+    ps = ["--", *exclude_pathspecs(exclude)]
+    d_ab = dc.parse_git_diff(git(repo, *DIFF_BASE, "-U0", "-M", *wsf, A[1], B[1], *ps))
+    blocks_ma = _blocks_by_path(dc.parse_git_diff(git(repo, *DIFF_BASE, "-U0", "-M", *wsf, M, A[1], *ps)))
+    blocks_mb = _blocks_by_path(dc.parse_git_diff(git(repo, *DIFF_BASE, "-U0", "-M", *wsf, M, B[1], *ps)))
+    map_a, _ = _name_map(repo, M, A[1], ps[1:])
+    map_b, _ = _name_map(repo, M, B[1], ps[1:])
+
+    def base_path(p, mp):
+        if p is None:
+            return "?"
+        return mp[p] if p in mp else p       # unlisted = unchanged since base
+
+    plan, specs = [], []
+    for f in d_ab:
+        pa, pb = f["old_path"], f["new_path"]
+        ma, mb_ = base_path(pa, map_a), base_path(pb, map_b)
+        pm = ma if ma != "?" else mb_
+        if pm == "?":
+            pm = None
+        plan.append((f, pa, pb, pm, ma, mb_))
+        if not f["binary"]:
+            specs += [pm and f"{M}:{pm}", pa and f"{A[1]}:{pa}", pb and f"{B[1]}:{pb}"]
+    blobs = _read_blobs(repo, specs)
+
+    def side_blocks(p, mapped, pm, table, rev, base_lines, side_lines):
+        if p is None:                    # file absent on this side
+            return [(0, len(base_lines), 0, 0)] if base_lines else []
+        if pm is None:                   # file absent in the merge-base
+            return [(0, 0, 0, len(side_lines))] if side_lines else []
+        if mapped == pm:                 # bulk diff covers it (absent = unchanged)
+            return table.get(p, [])
+        return _blob_blocks(repo, ws, f"{M}:{pm}", f"{rev}:{p}")
+
+    files = []
+    for f, pa, pb, pm, ma, mb_ in plan:
+        rec = {"old_path": pa, "new_path": pb, "base_path": pm, "status": f["status"],
+               "binary": f["binary"], "regions": []}
+        if not f["binary"]:
+            base = blobs.get(f"{M}:{pm}", []) if pm else []
+            la = blobs.get(f"{A[1]}:{pa}", []) if pa else []
+            lb = blobs.get(f"{B[1]}:{pb}", []) if pb else []
+            ba = side_blocks(pa, ma, pm, blocks_ma, A[1], base, la)
+            bb = side_blocks(pb, mb_, pm, blocks_mb, B[1], base, lb)
+            hab = [hunk_block(h) for h in f["hunks"]]
+            for m1, m2 in three_way_regions(hab, ba, bb, len(base), ctx):
+                rec["regions"].append(render_region(m1, m2, base, la, lb, ba, bb))
+        rec["adds"] = sum(c["k"] == "add" for r in rec["regions"] for row in r["rows"] for c in row)
+        rec["dels"] = sum(c["k"] == "del" for r in rec["regions"] for row in r["rows"] for c in row)
+        files.append(rec)
+    return {
+        "mode": "three-way",
+        "before": side_info(repo, A, a_spec.strip()),
+        "after": side_info(repo, B, b_spec.strip()),
+        "merge_base": commit_info(repo, M),
+        "notes": [],
+        "files": files,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Recent repositories & path completion
+# --------------------------------------------------------------------------- #
+def state_file():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(base) / PROG / "recent.json"
+
+
+def load_recent():
+    try:
+        data = json.loads(state_file().read_text())
+        return [p for p in data if isinstance(p, str)][:MAX_RECENT]
+    except Exception:
+        return []
+
+
+def remember_repo(root):
+    recent = [root] + [p for p in load_recent() if p != root]
+    try:
+        sf = state_file()
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sf.with_suffix(".tmp")
+        tmp.write_text(json.dumps(recent[:MAX_RECENT], indent=1))
+        tmp.replace(sf)
+    except OSError:
+        pass
+
+
+def settings_file():
+    return state_file().with_name("repos.json")
+
+
+def load_settings(root):
+    """Remembered per-repository settings (currently just the exclude list)."""
+    try:
+        data = json.loads(settings_file().read_text())
+        res = data.get(root)
+        return res if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(root, **kw):
+    try:
+        sf = settings_file()
+        try:
+            data = json.loads(sf.read_text())
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        entry = {**data.get(root, {}), **kw}
+        if data.get(root) == entry:
+            return
+        data[root] = entry
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sf.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+        tmp.replace(sf)
+    except OSError:
+        pass
+
+
+def complete_dirs(prefix, limit=60):
+    """Directories matching a partially typed path, flagging git repositories."""
+    typed = prefix or ""
+    full = os.path.expanduser(typed) if typed else ""
+    if not full:
+        return []
+    d, stem = (full, "") if full.endswith("/") else os.path.split(full)
+    d = d or "."
+    try:
+        names = sorted(e.name for e in os.scandir(d)
+                       if e.is_dir() and e.name.startswith(stem)
+                       and (stem.startswith(".") or not e.name.startswith(".")))
+    except OSError:
+        return []
+    shown_dir = typed[:len(typed) - len(stem)]
+    res = []
+    for n in names[:limit]:
+        res.append({"path": shown_dir + n + "/",
+                    "repo": os.path.exists(os.path.join(d, n, ".git"))})
+    return res
+
+
+# --------------------------------------------------------------------------- #
+# HTTP server
+# --------------------------------------------------------------------------- #
+HERE = Path(os.path.realpath(__file__)).parent
+
+
+def page_html(defaults):
+    tpl = (HERE / "diffscope.html").read_text()
+    # The JSON lands inside a <script>; keep "</" from closing it early.
+    return tpl.replace("/*DEFAULTS*/null", json.dumps(defaults).replace("</", "<\\/"))
+
+
+def handle_api(route, q):
+    def arg(k, default=""):
+        return q.get(k, [default])[0]
+
+    if route == "complete":
+        return {"items": complete_dirs(arg("path"))}
+    if route == "recent":
+        return {"items": load_recent()}
+    root, bare = open_repo(arg("repo", "."))
+    if route == "repo":
+        info = repo_info(root, bare)
+        remember_repo(root)
+        info["recent"] = load_recent()
+        info["exclude"] = load_settings(root).get("exclude", "")
+        return info
+    if route == "revs":
+        return search_revs(root, bare, arg("q"))
+    if route == "diff":
+        mode = arg("mode", "three-dot")
+        if mode not in MODES:
+            raise GitError(f"unknown mode {mode!r}")
+        try:
+            ctx = max(0, min(int(arg("ctx", "3")), 1_000_000))
+        except ValueError:
+            ctx = 3
+        ws = arg("ws") == "1"
+        before, after = arg("before"), arg("after")
+        exclude = " ".join(arg("exclude").split())
+        if mode == "three-way":
+            res = three_way(root, bare, before, after, ctx, ws, exclude)
+        else:
+            res = two_way(root, bare, before, after, mode, ctx, ws,
+                          arg("untracked", "1") == "1", exclude)
+        if "exclude" in q:
+            save_settings(root, exclude=exclude)    # remember per repository
+        res["exclude"] = exclude
+        return res
+    return None
+
+
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]", "::1"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):          # keep the console quiet
+        pass
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def do_GET(self):
+        # When bound to loopback, refuse other Host names (DNS-rebinding guard).
+        if self.server.loopback_only:
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if host not in LOOPBACK_NAMES:
+                self._send(403, "forbidden host")
+                return
+        u = urlsplit(self.path)
+        # Match by suffix so the page also works behind a reverse proxy that
+        # forwards a path prefix (e.g. /diffscope/ → the socket) unstripped.
+        if u.path.endswith("/") or u.path.endswith("/index.html"):
+            self._send(200, page_html(self.server.defaults))
+        elif "/api/" in u.path:
+            try:
+                res = handle_api(u.path.rsplit("/api/", 1)[1], parse_qs(u.query))
+            except GitError as e:
+                self._json(400, {"error": str(e)})
+                return
+            except Exception as e:      # don't kill the server on a bug
+                self._json(500, {"error": f"internal error: {type(e).__name__}: {e}"})
+                return
+            if res is None:
+                self._json(404, {"error": "unknown endpoint"})
+            else:
+                self._json(200, res)
+        elif u.path.endswith("/favicon.ico"):
+            self._send(204, b"")
+        else:
+            self._send(404, "not found")
+
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def get_request(self):
+        conn, _ = super().get_request()
+        return conn, ("unix", 0)    # BaseHTTPRequestHandler expects a (host, port)
+
+
+def _clear_stale_socket(path):
+    """Remove a leftover socket file from a dead server; refuse anything else."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        sys.exit(f"{PROG}: {path} exists and is not a socket")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.connect(path)
+    except (ConnectionRefusedError, FileNotFoundError):
+        os.unlink(path)             # nobody listening: stale
+        return
+    finally:
+        probe.close()
+    sys.exit(f"{PROG}: {path} is in use by a running server")
+
+
+def serve_socket(defaults, path, mode):
+    path = os.path.abspath(os.path.expanduser(path))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _clear_stale_socket(path)
+    # Create the socket with the requested permissions from the start (no
+    # window where it's more open), then chmod in case the umask was stricter.
+    old = os.umask(0o777 & ~mode)
+    try:
+        httpd = UnixHTTPServer(path, Handler)
+    finally:
+        os.umask(old)
+    os.chmod(path, mode)
+    # Access control is the socket's file mode; the Host header is whatever the
+    # reverse proxy in front of it forwards, so don't check it.
+    httpd.defaults, httpd.loopback_only = defaults, False
+    print(f"{PROG}: serving on unix socket {path} (mode {mode:o})  (Ctrl-C to stop)",
+          flush=True)
+
+    def on_term(*_):                # e.g. systemd stop: clean up like Ctrl-C does
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print(f"\n{PROG}: stopped.")
+    finally:
+        httpd.server_close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def serve(defaults, host, port, open_browser):
+    httpd = None
+    for p in range(port, port + 20):
+        try:
+            httpd = ThreadingHTTPServer((host, p), Handler)
+            port = p
+            break
+        except OSError:
+            continue
+    if httpd is None:
+        sys.exit(f"{PROG}: no free port in {port}..{port + 19} on {host}")
+    httpd.defaults = defaults
+    httpd.loopback_only = host in ("127.0.0.1", "localhost", "::1")
+    wildcard = host in ("0.0.0.0", "::", "")
+    q = urlencode({k: v for k, v in defaults.items() if v or k == "exclude"}, quote_via=quote)
+    url = f"http://{'localhost' if wildcard else host}:{port}/" + (f"?{q}" if q else "")
+    print(f"{PROG}: serving {url}  (Ctrl-C to stop)", flush=True)
+    if wildcard:
+        print(f"{PROG}: listening on all interfaces ({host}:{port}). No auth, and the "
+              "page can read any repository this user can — trusted networks only.",
+              flush=True)
+    elif not httpd.loopback_only:
+        print(f"{PROG}: bound to {host} (not loopback); the server has no auth.", flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print(f"\n{PROG}: stopped.")
+    finally:
+        httpd.server_close()
+
+
+def _octal_mode(text):
+    try:
+        mode = int(text, 8)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an octal mode: {text!r}")
+    if not 0 <= mode <= 0o777:
+        raise argparse.ArgumentTypeError(f"mode out of range: {text!r}")
+    return mode
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog=PROG, description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("before", nargs="?", help="initial BEFORE side (default: HEAD)")
+    p.add_argument("after", nargs="?",
+                   help=f"initial AFTER side (default: {WORKTREE!r}; also {INDEX!r})")
+    p.add_argument("-C", "--directory", metavar="DIR", default=".",
+                   help="initial repository (default: cwd)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--two-dot", dest="mode", action="store_const", const="two-dot",
+                   help="start in two-dot mode (compare the tips)")
+    g.add_argument("--three-way", dest="mode", action="store_const", const="three-way",
+                   help="start in three-way mode")
+    p.add_argument("-x", "--exclude", metavar="PATHS",
+                   help="initial exclude list, e.g. 'stage0 **/*.olean' (default: the "
+                        "list last used for this repository)")
+    p.add_argument("--host", help="address to bind (default: 127.0.0.1)")
+    p.add_argument("-p", "--port", type=int,
+                   help="port to serve on (default: 8766; tries the next few if busy)")
+    p.add_argument("--socket", metavar="PATH",
+                   help="listen on a unix domain socket instead of TCP (e.g. behind a "
+                        "reverse proxy); implies --no-open")
+    p.add_argument("--socket-mode", metavar="MODE", default="600", type=_octal_mode,
+                   help="file permissions of the socket, in octal (default: 600)")
+    p.add_argument("--no-open", action="store_true", help="don't open a browser")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.socket and (args.host is not None or args.port is not None):
+        parser.error("--socket can't be combined with --host/--port")
+    try:
+        root, _ = open_repo(args.directory)
+    except GitError as e:
+        root = ""
+        print(f"{PROG}: {e} — pick a repository in the page.", file=sys.stderr)
+    defaults = {"repo": root, "before": args.before or "HEAD",
+                "after": args.after or WORKTREE, "mode": args.mode or "three-dot"}
+    if args.exclude is not None:
+        defaults["exclude"] = args.exclude
+    if args.socket:
+        serve_socket(defaults, args.socket, args.socket_mode)
+    else:
+        serve(defaults, args.host or "127.0.0.1", args.port or 8766, not args.no_open)
+
+
+if __name__ == "__main__":
+    main()
