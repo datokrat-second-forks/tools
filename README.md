@@ -20,6 +20,7 @@ Note: I'm using these inside a heavily restrained sandbox, and they were develop
 | [`impgraph`](impgraph/) | Analyze the Lean 4 module import graph straight from the source tree: `impact` models adding/removing an `import` (closure growth, cycle detection, downstream footprint), distinguishing build-order edges from `public import` visibility; plus `closure`, `path`, and `importers`. |
 | [`lowprio`](lowprio/) | Cap the total memory that unimportant jobs may use: runs commands in one cgroup v2 group with a hard `memory.max` ceiling (default 70% of the machine's allowance) so a runaway `lake build` is killed in milliseconds instead of freezing the box in reclaim thrash; `--high` throttling stays off because it stalls forever without swap. |
 | [`statusline`](statusline/) | A Claude Code status line: `user@host:cwd` like the default `PS1`, plus the 7-day rate-limit usage (color-coded) and time until reset. `install.sh` copies it into `~/.claude` and asks before overwriting an existing one. |
+| [`session-backup`](session-backup/) | Keep Claude Code transcripts beyond `cleanupPeriodDays`: a `SessionStart` hook mirrors `~/.claude/projects` with rsync (never deleting) into `~/claude-session-backups/mirror`. `install.sh` backs up `settings.json` and adds the hook idempotently. |
 
 ## Layout
 
