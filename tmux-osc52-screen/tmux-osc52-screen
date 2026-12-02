@@ -1,0 +1,11 @@
+#!/bin/sh
+# Copy the newest tmux buffer to the local clipboard through GNU screen.
+# screen only forwards short DCS strings, so the OSC 52 is split into 76-char pieces.
+# Each piece goes out as its own "ESC P ... ESC \" passthrough; the terminal
+# outside screen sees one plain OSC 52 after screen strips the wrappers.
+b64=$(tmux save-buffer - | base64 | tr -d '\n')
+seq=$(printf '%s' "$b64" | awk -v ESC="$(printf '\033')" '
+  { n = length($0); printf "%sP%s]52;c;", ESC, ESC
+    for (i = 1; i <= n; i += 76) { if (i > 1) printf "%sP", ESC; printf "%s%s\\", substr($0, i, 76), ESC }
+    printf "%sP\007%s\\", ESC, ESC }')
+for tty in $(tmux list-clients -F '#{client_tty}'); do printf '%s' "$seq" > "$tty"; done

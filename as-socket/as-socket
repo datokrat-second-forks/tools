@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""as-socket - expose a command's TCP port on a Unix socket while it runs.
+
+    as-socket [HOST:]PORT SOCKET -- COMMAND [ARG...]
+
+Starts COMMAND, listens on the Unix socket SOCKET, and forwards every
+connection made to it to HOST:PORT (default host: localhost), where COMMAND is
+expected to listen. When COMMAND exits, the socket is removed and as-socket
+exits with COMMAND's status (128+N if it was killed by signal N).
+
+Connections that arrive before COMMAND listens wait for up to 30 seconds
+instead of failing. SIGTERM and SIGHUP are passed on to COMMAND; SIGINT is
+not, because Ctrl-C already reaches COMMAND through the process group. If
+as-socket itself dies, COMMAND receives SIGTERM.
+
+A leftover socket nobody listens on is replaced. A socket that is in use, or a
+path that is not a socket, is an error (exit status 2).
+"""
+
+import ctypes
+import errno
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+CONNECT_PATIENCE = 30.0
+PR_SET_PDEATHSIG = 1
+
+
+def die(msg):
+    print(f"as-socket: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse_args(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        sys.exit(0)
+    if "--" not in argv:
+        die("usage: as-socket [HOST:]PORT SOCKET -- COMMAND [ARG...]")
+    i = argv.index("--")
+    head, cmd = argv[:i], argv[i + 1:]
+    if len(head) != 2 or not cmd:
+        die("usage: as-socket [HOST:]PORT SOCKET -- COMMAND [ARG...]")
+    target, path = head
+    host, _, port = target.rpartition(":")
+    host = host.strip("[]") or "localhost"
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        die(f"invalid port: {target}")
+    return (host, int(port)), path, cmd
+
+
+def claim_socket_path(path):
+    """Remove a stale socket at `path`; refuse anything else that is there."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        die(f"{path} exists and is not a socket")
+    with socket.socket(socket.AF_UNIX) as probe:
+        try:
+            probe.connect(path)
+        except ConnectionRefusedError:
+            os.unlink(path)
+            return
+        except OSError as e:
+            die(f"cannot probe {path}: {e}")
+    die(f"{path} is in use by another process")
+
+
+def pump(src, dst):
+    try:
+        while data := src.recv(65536):
+            dst.sendall(data)
+        dst.shutdown(socket.SHUT_WR)
+    except OSError:
+        for s in (src, dst):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def connect_upstream(target, done):
+    deadline = time.monotonic() + CONNECT_PATIENCE
+    while True:
+        try:
+            return socket.create_connection(target)
+        except ConnectionRefusedError:
+            if done.is_set() or time.monotonic() > deadline:
+                return None
+            time.sleep(0.1)
+        except OSError:
+            return None
+
+
+def handle(client, target, done):
+    with client:
+        upstream = connect_upstream(target, done)
+        if upstream is None:
+            return
+        with upstream:
+            back = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+            back.start()
+            pump(client, upstream)
+            back.join()
+
+
+def serve(listener, target, done):
+    while True:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            return  # listener shut down
+        threading.Thread(target=handle, args=(client, target, done), daemon=True).start()
+
+
+def die_with_parent(parent):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    if os.getppid() != parent:  # parent died before prctl took effect
+        os._exit(1)
+
+
+def main(argv):
+    target, path, cmd = parse_args(argv)
+    claim_socket_path(path)
+
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(path)
+    except OSError as e:
+        die(f"cannot bind {path}: {e}")
+    listener.listen(128)
+
+    done = threading.Event()
+    try:
+        parent = os.getpid()
+        try:
+            proc = subprocess.Popen(cmd, preexec_fn=lambda: die_with_parent(parent))
+        except OSError as e:
+            die(f"cannot run {cmd[0]}: {e}")
+
+        def forward(signum, _frame):
+            try:
+                proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        signal.signal(signal.SIGTERM, forward)
+        signal.signal(signal.SIGHUP, forward)
+        signal.signal(signal.SIGINT, lambda *_: None)
+
+        threading.Thread(target=serve, args=(listener, target, done), daemon=True).start()
+        status = proc.wait()
+    finally:
+        done.set()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        try:
+            listener.shutdown(socket.SHUT_RDWR)  # wakes the blocked accept()
+        except OSError as e:
+            if e.errno != errno.ENOTCONN:
+                raise
+        listener.close()
+
+    return 128 - status if status < 0 else status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

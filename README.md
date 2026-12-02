@@ -22,6 +22,8 @@ Note: I'm using these inside a heavily restrained sandbox, and they were develop
 | [`lowprio`](lowprio/) | Cap the total memory that unimportant jobs may use: runs commands in one cgroup v2 group with a hard `memory.max` ceiling (default 70% of the machine's allowance) so a runaway `lake build` is killed in milliseconds instead of freezing the box in reclaim thrash; `--high` throttling stays off because it stalls forever without swap. |
 | [`statusline`](statusline/) | A Claude Code status line: `user@host:cwd` like the default `PS1`, plus the 7-day rate-limit usage (color-coded) and time until reset. `install.sh` copies it into `~/.claude` and asks before overwriting an existing one. |
 | [`session-backup`](session-backup/) | Keep Claude Code transcripts beyond `cleanupPeriodDays`: a `SessionStart` hook mirrors `~/.claude/projects` with rsync (never deleting) into `~/claude-session-backups/mirror`. `install.sh` backs up `settings.json` and adds the hook idempotently. |
+| [`as-socket`](as-socket/) | Expose a command's TCP port on a Unix socket for as long as the command runs: `as-socket 8083 app.sock -- cmd...` forwards socket connections to `localhost:8083`, removes the socket when the command exits, and passes on its exit status. |
+| [`tmux-osc52-screen`](tmux-osc52-screen/) | Copy from tmux to the local clipboard when tmux runs inside GNU screen: a tmux hook sends the OSC 52 sequence in 76-character DCS pieces, which screen forwards. `install.sh` backs up `~/.tmux.conf` and writes a managed block idempotently. |
 
 ## Layout
 
